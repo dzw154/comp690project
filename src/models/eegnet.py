@@ -26,11 +26,33 @@ from ..config import CFG
 E = CFG["eegnet"]
 
 
+def _rocm_windows_fix() -> None:
+    """ROCm on Windows: MIOpen compiles some kernels (e.g. batch norm) at runtime with
+    hiprtc, which picks up Visual Studio's C++ headers but not clang's own C headers
+    (and this PC has no Windows SDK), so the build fails with "'stddef.h' file not
+    found". Pointing hiprtc at the clang resource headers shipped in the ROCm wheel
+    fixes it. Must run before the first GPU kernel is compiled."""
+    import os
+    import sys
+    from glob import glob
+
+    if sys.platform != "win32" or not getattr(torch.version, "hip", None):
+        return
+    if "HIPRTC_COMPILE_OPTIONS_APPEND" in os.environ:
+        return
+    site = Path(torch.__file__).resolve().parents[1]
+    inc = sorted(glob(str(site / "_rocm_sdk_core" / "lib" / "llvm" / "lib" / "clang" / "*" / "include")))
+    if inc:
+        os.environ["HIPRTC_COMPILE_OPTIONS_APPEND"] = f"-isystem {Path(inc[-1]).as_posix()}"
+
+
 def resolve_device(device: str | None = None) -> torch.device:
     """'auto' (default, from config) -> the GPU if PyTorch sees one (CUDA or ROCm/HIP), else CPU."""
     device = device or E.get("device", "auto")
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device.startswith("cuda"):
+        _rocm_windows_fix()
     return torch.device(device)
 
 
