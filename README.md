@@ -9,6 +9,25 @@ wrapper) for two datasets:
 
 The raw datasets stay where they are (`D:\comp690\Project\hinss`, `...\GameEmo`) and are only read.
 
+## Frontend dashboard
+
+The Next.js dashboard lives in [`frontend/`](frontend/README.md). Its default mock
+mode runs independently of model training and does not require EEG datasets or a backend.
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Open http://localhost:3000 and select **Mock demo**. Use Node 24.x and the
+checked-in lockfile. EEG replay integration is planned; the frontend already includes
+an HTTP/SSE provider for the future FastAPI backend.
+
+Design references: [System design](docs/design.md),
+[Dashboard user flow](docs/dashboard-user-flow.md), and
+[Data model contract](docs/Data%20Model%20Contract.md).
+
 ## Setup
 
 ```bash
