@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+cache/
+*.npz
+# fitted models and training checkpoints (regenerable; can be large)
+model_weights/*
+!model_weights/README.md
+# run outputs (large: per-window probabilities); regenerate with scripts/run.py
+results/*.txt
+.ipynb_checkpoints/
+results/*.json

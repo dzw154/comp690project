@@ -1,0 +1,57 @@
+# Central configuration. Paths are resolved relative to this file's directory
+# (the repo root) unless absolute.
+
+data_root: "D:/comp690/Project"          # raw datasets live here; never modified
+cache_dir: "cache"                        # .npz caches (git-ignored)
+results_dir: "results"                    # metrics JSON per run
+weights_dir: "model_weights"              # fitted models and training checkpoints
+seed: 42
+
+hinss:
+  subdir: "hinss/sourcedata"
+  sessions: [1, 2]                        # session 3 is unlabeled; ignored
+  conditions: {MATBeasy: 0, MATBmed: 1, MATBdiff: 2}
+  class_names: [easy, medium, difficult]
+  sfreq: 250
+  sfreq_eegnet: 128                       # second cache, (n, 61, 256)
+  channels_14: [AF3, AF4, F3, F4, F7, F8, FC5, FC6, O1, O2, P7, P8, T7, T8]
+
+gameemo:
+  subdir: "GameEmo/Database for Emotion Recognition System Based on EEG Signals and Various Computer Games - GAMEEMO/GAMEEMO"
+  channels: [AF3, AF4, F3, F4, F7, F8, FC5, FC6, O1, O2, P7, P8, T7, T8]
+  sfreq: 128
+  bandpass: [1.0, 45.0]
+  notch: 50.0
+  window_s: 2.0
+  reject_ptp_uv: 150.0
+  max_reject_fraction: 0.5                # drop a subject losing more than this
+  games: {G1: boring, G2: calm, G3: horror, G4: funny}
+  valence: {G1: 0, G2: 1, G3: 0, G4: 1}   # 0 = negative, 1 = positive
+  valence_names: [negative, positive]
+
+features:
+  welch_seg_s: 1.0
+  welch_overlap: 0.5
+  bands_hinss: {theta: [4, 8], alpha: [8, 13], beta: [13, 30]}
+  bands_gameemo: {delta: [1, 4], theta: [4, 8], alpha: [8, 13], beta: [13, 30], gamma: [30, 45]}
+  asymmetry_pairs: [[F4, F3], [AF4, AF3], [F8, F7]]
+
+tuning:
+  C_grid: [0.001, 0.01, 0.1, 1.0, 10.0, 100.0]
+  inner_folds: 3
+  default_C: 1.0                          # per-subject (cross-session) classical models
+
+eegnet:
+  F1: 8
+  D: 2
+  F2: 16
+  kernel_length: 64
+  lr: 0.001
+  batch_size: 64
+  max_epochs: 100
+  patience: 10
+  dropout_loso: 0.25
+  dropout_cross_session: 0.5
+  val_subject_fraction: 0.15              # training subjects held out for early stopping
+  checkpoint_fractions: [0.25, 0.50, 0.75]
+  num_threads: 6
