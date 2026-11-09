@@ -58,3 +58,4 @@ eegnet:
   dropout_cross_session: 0.5
   val_subject_fraction: 0.15              # training subjects held out for early stopping
   num_threads: 6
+  device: auto                            # auto = GPU if PyTorch sees one (CUDA or ROCm), else CPU

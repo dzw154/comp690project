@@ -10,3 +10,4 @@ model_weights/*
 results/*.txt
 .ipynb_checkpoints/
 results/*.json
+.venv-rocm/

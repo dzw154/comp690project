@@ -44,6 +44,7 @@ def capture_rng(loader_gen: torch.Generator | None = None) -> dict:
         "numpy": np.random.get_state(),
         "torch": torch.get_rng_state(),
         "loader": loader_gen.get_state() if loader_gen is not None else None,
+        "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
     }
 
 
@@ -53,6 +54,11 @@ def restore_rng(state: dict, loader_gen: torch.Generator | None = None) -> None:
     torch.set_rng_state(state["torch"])
     if loader_gen is not None and state.get("loader") is not None:
         loader_gen.set_state(state["loader"])
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        try:
+            torch.cuda.set_rng_state_all(state["cuda"])
+        except RuntimeError:  # different number of GPUs than when saved
+            pass
 
 
 def save(path: Path, state: dict) -> None:

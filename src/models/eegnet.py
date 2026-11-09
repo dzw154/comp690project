@@ -19,12 +19,24 @@ import numpy as np
 import torch
 from sklearn.base import BaseEstimator, ClassifierMixin
 from torch import nn
-from torch.utils.data import DataLoader, TensorDataset
 
 from .. import checkpoint as ck
 from ..config import CFG
 
 E = CFG["eegnet"]
+
+
+def resolve_device(device: str | None = None) -> torch.device:
+    """'auto' (default, from config) -> the GPU if PyTorch sees one (CUDA or ROCm/HIP), else CPU."""
+    device = device or E.get("device", "auto")
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    return torch.device(device)
+
+
+def _cpu_state(sd: dict) -> dict:
+    """Copy a state dict to CPU so checkpoints load on any machine."""
+    return {k: v.detach().cpu().clone() for k, v in sd.items()}
 
 
 def build_eegnet(n_chans: int, n_outputs: int, n_times: int, drop_prob: float,
@@ -42,7 +54,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
                  patience: int = E["patience"], val_fraction: float = E["val_subject_fraction"],
                  checkpoint_fractions=tuple(CFG["checkpoint_fractions"]), seed: int = CFG["seed"],
                  channel_scale: bool = True, fold_dir: str | None = None,
-                 meta: dict | None = None, verbose: bool = True):
+                 meta: dict | None = None, verbose: bool = True, device: str | None = None):
         self.n_classes = n_classes
         self.drop_prob = drop_prob
         self.lr = lr
@@ -56,6 +68,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         self.fold_dir = fold_dir
         self.meta = meta
         self.verbose = verbose
+        self.device = device
 
     # ---------------------------------------------------------------- helpers
     def _log(self, msg: str) -> None:
@@ -93,12 +106,13 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
             "kind": "eegnet",
             "epoch": epoch,
             "max_epochs": self.max_epochs,
-            "model_state": copy.deepcopy(model.state_dict()),
+            "model_state": _cpu_state(model.state_dict()),
             "optimizer_state": copy.deepcopy(opt.state_dict()),
             "early_stopping": copy.deepcopy(best),
             "history": list(history),
             "rng": ck.capture_rng(loader_gen),
             "hparams": self._hparams(),
+            "device": str(self.device_),
             "train_config": dict(lr=self.lr, batch_size=self.batch_size, patience=self.patience,
                                  seed=self.seed, val_fraction=self.val_fraction,
                                  checkpoint_fractions=list(self.checkpoint_fractions)),
@@ -110,6 +124,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
     # ---------------------------------------------------------------- fit
     def fit(self, X, y, groups=None, protect_group=None):
         torch.set_num_threads(E["num_threads"])
+        self.device_ = dev = resolve_device(self.device)
         fold_dir = Path(self.fold_dir) if self.fold_dir else None
         final_path = fold_dir / ck.final_name("EEGNet") if fold_dir else None
         self.n_chans_, self.n_times_ = X.shape[1], X.shape[2]
@@ -131,19 +146,22 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         groups = np.zeros(len(y), int) if groups is None else np.asarray(groups)
         rng = np.random.RandomState(self.seed)
         tr, va, val_groups = self._split_val(groups, protect_group, rng)
+        # Whole fold on the device once (Hinss, the largest, is ~0.8 GB as float32);
+        # batches are index slices, shuffled by a CPU generator so the order is
+        # reproducible and its state can be checkpointed.
         Xs = torch.from_numpy(self._scale(X))
         yt = torch.from_numpy(np.asarray(y, dtype=np.int64))
+        Xtr, ytr = Xs[tr].to(dev), yt[tr].to(dev)
+        Xva, yva = Xs[va].to(dev), yt[va].to(dev)
+        del Xs
 
         torch.manual_seed(self.seed)
         loader_gen = torch.Generator().manual_seed(self.seed)
-        train_dl = DataLoader(TensorDataset(Xs[tr], yt[tr]), batch_size=self.batch_size,
-                              shuffle=True, generator=loader_gen)
-        val_dl = DataLoader(TensorDataset(Xs[va], yt[va]), batch_size=512)
 
-        model = build_eegnet(**self._hparams())
+        model = build_eegnet(**self._hparams()).to(dev)
         opt = torch.optim.Adam(model.parameters(), lr=self.lr)
         loss_fn = nn.CrossEntropyLoss()
-        best = {"val_loss": float("inf"), "epoch": 0, "state": copy.deepcopy(model.state_dict()),
+        best = {"val_loss": float("inf"), "epoch": 0, "state": _cpu_state(model.state_dict()),
                 "bad_epochs": 0}
         history: list[dict] = []
         start_epoch = 0
@@ -166,18 +184,21 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
             t0 = time.time()
             model.train()
             tl, n = 0.0, 0
-            for xb, yb in train_dl:
+            perm = torch.randperm(len(ytr), generator=loader_gen).to(dev)
+            for i in range(0, len(perm), self.batch_size):
+                idx = perm[i:i + self.batch_size]
+                xb, yb = Xtr[idx], ytr[idx]
                 opt.zero_grad()
                 loss = loss_fn(model(xb), yb)
                 loss.backward()
                 opt.step()
                 tl += loss.item() * len(yb)
                 n += len(yb)
-            vl, vacc = self._evaluate_loss(model, val_dl, loss_fn)
+            vl, vacc = self._evaluate_loss(model, Xva, yva, loss_fn)
             history.append(dict(epoch=epoch, train_loss=tl / max(n, 1), val_loss=vl, val_acc=vacc,
                                 seconds=time.time() - t0))
             if vl < best["val_loss"] - 1e-4:
-                best = {"val_loss": vl, "epoch": epoch, "state": copy.deepcopy(model.state_dict()),
+                best = {"val_loss": vl, "epoch": epoch, "state": _cpu_state(model.state_dict()),
                         "bad_epochs": 0}
             else:
                 best["bad_epochs"] += 1
@@ -191,7 +212,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
                 self._log(f"  [eegnet] early stop at epoch {epoch} (best {best['epoch']})")
                 stopped_early = True
 
-        model.load_state_dict(best["state"])
+        model.load_state_dict(best["state"])  # CPU tensors are copied onto the model's device
         self.model_ = model.eval()
         self.history_ = history
         self.best_epoch_ = best["epoch"]
@@ -204,10 +225,11 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         return self
 
     @torch.no_grad()
-    def _evaluate_loss(self, model, dl, loss_fn):
+    def _evaluate_loss(self, model, Xva, yva, loss_fn):
         model.eval()
         tot, correct, n = 0.0, 0, 0
-        for xb, yb in dl:
+        for i in range(0, len(yva), 512):
+            xb, yb = Xva[i:i + 512], yva[i:i + 512]
             out = model(xb)
             tot += loss_fn(out, yb).item() * len(yb)
             correct += (out.argmax(1) == yb).sum().item()
@@ -226,16 +248,18 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         self.n_classes = hp["n_outputs"]
         self.classes_ = np.arange(self.n_classes)
         self.scaler_ = st["scaler"]
+        self.device_ = resolve_device(self.device)
         model = build_eegnet(**hp)
         model.load_state_dict(st["model_state"])
-        self.model_ = model.eval()
+        self.model_ = model.to(self.device_).eval()
         self.history_ = st.get("history", [])
         return self
 
     @torch.no_grad()
     def predict_proba(self, X):
         Xs = torch.from_numpy(self._scale(X))
-        out = [torch.softmax(self.model_(Xs[i:i + 512]), dim=1) for i in range(0, len(Xs), 512)]
+        out = [torch.softmax(self.model_(Xs[i:i + 512].to(self.device_)), dim=1).cpu()
+               for i in range(0, len(Xs), 512)]
         return torch.cat(out).numpy()
 
     def predict(self, X):
