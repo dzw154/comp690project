@@ -71,10 +71,17 @@ def build_cache(subject: int, session: int, overwrite: bool = False) -> None:
     X = np.concatenate(Xs)
     meta = dict(y=np.concatenate(ys).astype(np.int64), recording=np.concatenate(recs),
                 order=np.concatenate(orders), ch_names=np.array(ch_ref))
-    np.savez(out250, X=X, sfreq=H["sfreq"], **meta)
+    _atomic_savez(out250, X=X, sfreq=H["sfreq"], **meta)
     # 250 -> 128 Hz is the rational factor 64/125; data is already low-passed at 40 Hz.
     X128 = resample_poly(X, 64, 125, axis=-1).astype(np.float32)
-    np.savez(out128, X=X128, sfreq=H["sfreq_eegnet"], **meta)
+    _atomic_savez(out128, X=X128, sfreq=H["sfreq_eegnet"], **meta)
+
+
+def _atomic_savez(path: Path, **arrays) -> None:
+    """Write to a temp file and rename, so an interrupted write never leaves a corrupt cache."""
+    tmp = path.with_name(path.stem + ".tmp.npz")
+    np.savez(tmp, **arrays)
+    tmp.replace(path)
 
 
 def load(subjects: list[int] | None = None, sessions: list[int] | None = None,
