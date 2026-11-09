@@ -130,7 +130,7 @@ class CheckpointedPipeline(BaseEstimator, ClassifierMixin):
                 n_splits = min(CFG["tuning"]["inner_folds"], len(np.unique(groups)))
                 gs = GridSearchCV(pipe, {f"{pipe.steps[-1][0]}__C": CFG["tuning"]["C_grid"]},
                                   cv=GroupKFold(n_splits=n_splits), scoring="balanced_accuracy",
-                                  n_jobs=-1, refit=False)
+                                  n_jobs=CFG["tuning"].get("n_jobs", 4), refit=False)
                 gs.fit(X, y, groups=groups)
                 self.best_params_ = gs.best_params_
                 pipe.set_params(**gs.best_params_)

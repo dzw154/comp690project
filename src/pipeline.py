@@ -113,8 +113,12 @@ def build_inputs(cfg: RunConfig, data: EEGData) -> tuple[np.ndarray, str]:
 
     if cfg.scaling == "subject-calibrated":
         X = per_group_zscore(X, units)
-    if cfg.align and cfg.model in ("ts_lr", "mdm"):
-        return per_group_recenter(covariances(X), units), "cov"
+    if cfg.model in ("ts_lr", "mdm"):
+        # Covariances are per-window and label-free, so they are computed once here
+        # instead of inside every fold and every C-search split. This also keeps the
+        # parallel C search small: (n, 61, 61) instead of (n, 61, 500) per worker.
+        C = covariances(X)
+        return (per_group_recenter(C, units), "cov_aligned") if cfg.align else (C, "cov")
     if cfg.align and cfg.model == "eegnet":
         X = per_group_euclidean_align(X, units)
     return X, "raw"
@@ -145,7 +149,7 @@ def make_folds(cfg: RunConfig, data: EEGData) -> list[dict]:
 
 def make_estimator(cfg: RunConfig, input_kind: str, n_classes: int, fold_dir=None, fold=None):
     tune = cfg.scheme == "loso"
-    chan_scale = cfg.scaling == "train-only"
+    chan_scale = cfg.scaling == "train-only" and input_kind != "cov_aligned"
     meta = {"run": cfg.to_dict(), "run_name": cfg.name,
             "fold": {k: fold[k] for k in ("id", "test_subject", "test_session")} if fold else None}
     fold_dir = str(fold_dir) if fold_dir else None

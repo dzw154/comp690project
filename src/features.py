@@ -57,4 +57,7 @@ def covariances(X: np.ndarray, estimator: str = "oas") -> np.ndarray:
     rank-deficient, average-referenced data positive definite)."""
     from pyriemann.estimation import Covariances
 
-    return Covariances(estimator=estimator).transform(X.astype(np.float64))
+    est = Covariances(estimator=estimator)
+    # chunked: the whole Hinss set as float64 would need ~3.3 GB at once
+    return np.concatenate([est.transform(X[i:i + 1000].astype(np.float64))
+                           for i in range(0, len(X), 1000)])

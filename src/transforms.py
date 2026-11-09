@@ -27,6 +27,19 @@ class ChannelScaler(BaseEstimator, TransformerMixin):
         return ((X - self.mean_) / self.std_).astype(np.float32)
 
 
+class CovChannelScaler(BaseEstimator, TransformerMixin):
+    """Train-only per-channel scaling applied to covariance matrices: C' = D^-1 C D^-1
+    with D = per-channel standard deviation estimated from the training windows'
+    covariance diagonals. This is the covariance-space version of ChannelScaler."""
+
+    def fit(self, X, y=None):
+        self.std_ = np.sqrt(np.mean(np.einsum("nii->ni", X), axis=0)) + 1e-12
+        return self
+
+    def transform(self, X):
+        return X / np.outer(self.std_, self.std_)[None]
+
+
 class Flatten(BaseEstimator, TransformerMixin):
     def fit(self, X, y=None):
         return self
