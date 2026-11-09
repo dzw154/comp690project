@@ -30,8 +30,13 @@ def main() -> None:
     if a.wait_for:
         f, text = a.wait_for.split(":", 1)
         print(f"waiting for '{text}' in {f}", flush=True)
-        while not (Path(f).exists() and text in Path(f).read_text(errors="ignore")
-                   and "balanced accuracy" in Path(f).read_text(errors="ignore").split(text)[-1]):
+        def ready() -> bool:  # a summary line for the run, e.g. "[<run>] balanced accuracy ..."
+            if not Path(f).exists():
+                return False
+            return any(text in ln and "balanced accuracy" in ln
+                       for ln in Path(f).read_text(errors="ignore").splitlines())
+
+        while not ready():
             time.sleep(20)
 
     deadline = time.time() + a.hours * 3600
