@@ -15,6 +15,7 @@ import numpy as np
 
 from .config import CFG, set_seed
 from .metrics import fold_metrics, recording_level, summarize
+from .models.classical import MODEL_NAMES
 from .pipeline import ITERATIVE, RunConfig, build_inputs, calibration_units, load_data, make_estimator, make_folds
 
 
@@ -29,13 +30,9 @@ def _json_default(o):
 
 
 def _fit(est, Z, y, groups, protect_group=None):
-    from sklearn.model_selection import GridSearchCV
+    from .models.incremental import CheckpointedPipeline
 
-    if isinstance(est, GridSearchCV):
-        from sklearn.model_selection import GroupKFold
-
-        # inner folds by subject; never more folds than training subjects
-        est.cv = GroupKFold(n_splits=min(est.cv.get_n_splits(), len(np.unique(groups))))
+    if isinstance(est, CheckpointedPipeline):  # bp_lr, ts_lr (C tuned inside by subject)
         est.fit(Z, y, groups=groups)
     elif hasattr(est, "max_epochs"):  # EEGNet
         est.fit(Z, y, groups=groups, protect_group=protect_group)
@@ -73,6 +70,9 @@ def run(cfg: RunConfig, save_models: bool = True, fresh: bool = False, verbose: 
         t0 = time.time()
         fold_dir = weights / f"fold_{fold['id']}"
         est = make_estimator(cfg, kind, n_classes, fold_dir=fold_dir if save_models else None, fold=fold)
+        if getattr(est, "meta", None) is not None:  # stored inside every checkpoint
+            est.meta.update(ch_names=data.ch_names, sfreq=data.sfreq, class_names=data.class_names,
+                            input_kind=kind)
         tr, te = fold["train"], fold["test"]
         groups = data.subject[tr]
         protect = fold["test_subject"] if cfg.scheme == "cross_session" else None
@@ -95,7 +95,7 @@ def run(cfg: RunConfig, save_models: bool = True, fresh: bool = False, verbose: 
         best = getattr(est, "best_params_", None)
         if best:
             fr["best_params"] = best
-        if cfg.model in ITERATIVE:
+        if cfg.model == "eegnet":
             fr["best_epoch"] = getattr(est, "best_epoch_", None)
             fr["epochs_run"] = len(getattr(est, "history_", []))
         if save_models and cfg.model not in ITERATIVE:
@@ -103,7 +103,7 @@ def run(cfg: RunConfig, save_models: bool = True, fresh: bool = False, verbose: 
             joblib.dump({"estimator": est, "run": cfg.to_dict(), "input_kind": kind,
                          "fold": {k2: fold[k2] for k2 in ("id", "test_subject", "test_session")},
                          "ch_names": data.ch_names, "sfreq": data.sfreq,
-                         "class_names": data.class_names}, fold_dir / "model.joblib")
+                         "class_names": data.class_names}, fold_dir / f"{MODEL_NAMES[cfg.model]}_final.joblib")
         fold_results.append(fr)
         if verbose:
             print(f"  fold {k + 1}/{len(folds)} {fold['id']}: bal_acc {m['balanced_accuracy']:.3f} "
@@ -157,6 +157,8 @@ def permutation_test(cfg: RunConfig, n_permutations: int = 100, observed: float 
         fold_scores = []
         for fold in folds:
             est = make_estimator(cfg, kind, n_classes)
+            if hasattr(est, "verbose"):
+                est.verbose = False
             tr, te = fold["train"], fold["test"]
             _fit(est, Z[tr], y[tr], data.subject[tr])
             fold_scores.append(fold_metrics(y[te], est.predict(Z[te]), n_classes)["balanced_accuracy"])

@@ -6,8 +6,8 @@ Training loop for one fold:
 
     training windows ──► split by subject ──► train subjects ──► mini-batches ──► Adam step
                                          └─► val subjects   ──► val loss ──► early stopping
-    after epoch 25 / 50 / 75 (of max 100) ──► ckpt_025/050/075.pt  (full resumable state)
-    on stop                                ──► final.pt (best-val weights)
+    after epoch 25 / 50 / 75 (of max 100) ──► EEGNet_checkpoint_25%/50%/75%.pt (full resumable state)
+    on stop                                ──► EEGNet_final.pt (best-val weights)
 """
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
     def __init__(self, n_classes: int, drop_prob: float = 0.25, lr: float = E["lr"],
                  batch_size: int = E["batch_size"], max_epochs: int = E["max_epochs"],
                  patience: int = E["patience"], val_fraction: float = E["val_subject_fraction"],
-                 checkpoint_fractions=tuple(E["checkpoint_fractions"]), seed: int = CFG["seed"],
+                 checkpoint_fractions=tuple(CFG["checkpoint_fractions"]), seed: int = CFG["seed"],
                  channel_scale: bool = True, fold_dir: str | None = None,
                  meta: dict | None = None, verbose: bool = True):
         self.n_classes = n_classes
@@ -111,7 +111,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
     def fit(self, X, y, groups=None, protect_group=None):
         torch.set_num_threads(E["num_threads"])
         fold_dir = Path(self.fold_dir) if self.fold_dir else None
-        final_path = fold_dir / "final.pt" if fold_dir else None
+        final_path = fold_dir / ck.final_name("EEGNet") if fold_dir else None
         self.n_chans_, self.n_times_ = X.shape[1], X.shape[2]
         self.classes_ = np.arange(self.n_classes)
 
@@ -148,7 +148,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         history: list[dict] = []
         start_epoch = 0
 
-        resume = ck.latest_resumable(fold_dir) if fold_dir else None
+        resume = ck.latest_resumable(fold_dir, "EEGNet") if fold_dir else None
         if resume is not None:
             st = ck.load(resume)
             model.load_state_dict(st["model_state"])
@@ -184,7 +184,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
             self._log(f"  [eegnet] epoch {epoch:3d}/{self.max_epochs} train {tl / max(n, 1):.4f} "
                       f"val {vl:.4f} acc {vacc:.3f} ({time.time() - t0:.1f}s)")
             if fold_dir is not None and epoch in save_at:
-                path = fold_dir / ck.ckpt_name(save_at[epoch])
+                path = fold_dir / ck.ckpt_name("EEGNet", save_at[epoch])
                 ck.save(path, self._state(epoch, model, opt, best, history, loader_gen, val_groups))
                 self._log(f"  [eegnet] checkpoint {path.name} ({int(save_at[epoch] * 100)}%)")
             if best["bad_epochs"] >= self.patience:

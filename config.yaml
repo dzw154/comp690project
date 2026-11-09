@@ -6,6 +6,7 @@ cache_dir: "cache"                        # .npz caches (git-ignored)
 results_dir: "results"                    # metrics JSON per run
 weights_dir: "model_weights"              # fitted models and training checkpoints
 seed: 42
+checkpoint_fractions: [0.25, 0.50, 0.75]   # iterative models save state at these points of max_epochs
 
 hinss:
   subdir: "hinss/sourcedata"
@@ -41,6 +42,9 @@ tuning:
   inner_folds: 3
   default_C: 1.0                          # per-subject (cross-session) classical models
 
+linear_sgd:                               # bp_lr and ts_lr classifier (epoch-trained logistic regression)
+  max_epochs: 100
+
 eegnet:
   F1: 8
   D: 2
@@ -53,5 +57,4 @@ eegnet:
   dropout_loso: 0.25
   dropout_cross_session: 0.5
   val_subject_fraction: 0.15              # training subjects held out for early stopping
-  checkpoint_fractions: [0.25, 0.50, 0.75]
   num_threads: 6

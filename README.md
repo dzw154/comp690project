@@ -82,24 +82,47 @@ window, mean ± SD across folds, and (GAMEEMO) recording-level majority-vote sco
 
 ## Checkpoints
 
-Only **EEGNet** trains iteratively, so only EEGNet writes training checkpoints:
+Every model that actually trains saves its state when training is 25%, 50% and
+75% complete, plus a final file. The dummy is excluded (nothing is trained).
 
-| File | When | Contents |
+```
+model_weights/<run_name>/fold_<id>/
+    EEGNet_checkpoint_25%.pt   EEGNet_checkpoint_50%.pt   EEGNet_checkpoint_75%.pt   EEGNet_final.pt
+    BandPowerLR_checkpoint_25%.joblib ... BandPowerLR_final.joblib        (bp_lr)
+    TangentSpaceLR_checkpoint_25%.joblib ... TangentSpaceLR_final.joblib  (ts_lr)
+    BandPowerLDA_final.joblib, MDM_final.joblib, Dummy_final.joblib       (single-fit models)
+```
+
+"Percent complete" means epochs out of `max_epochs` (100 for both EEGNet and the
+logistic regressions, set in `config.yaml`).
+
+| Model | How it trains | Checkpoint contents |
 |---|---|---|
-| `ckpt_025.pt`, `ckpt_050.pt`, `ckpt_075.pt` | after epoch 25, 50, 75 of `max_epochs` = 100 | weights, optimizer state, epoch, early-stopping state (best loss, best weights, patience counter), loss history, python/numpy/torch/DataLoader RNG states, hyperparameters, train-only scaler, run config and fold |
-| `final.pt` | when training stops | best-validation weights + the same metadata |
+| EEGNet | Adam, mini-batches, up to 100 epochs, early stopping (patience 10) on held-out training subjects | weights, optimizer state, epoch, early-stopping state (best loss, best weights, patience counter), loss history, python/numpy/torch/DataLoader RNG states, hyperparameters, train-only scaler, run config and fold |
+| Band power + LR, tangent space + LR | the logistic regression is trained by epochs (SGD, log loss, L2 with alpha = 1/(C·n)), one shuffled pass per epoch; preprocessing (scalers, covariances, tangent-space reference) is fitted once first; under LOSO, C is chosen by inner GroupKFold before training | the whole pipeline (fitted preprocessing + partially trained classifier with its step counter), epoch, chosen C, shuffle RNG state, run config, fold, channel names |
+| Shrinkage LDA, MDM | closed-form, single call: no epochs, so no intermediate state exists | final model only |
 
-* **Resume**: re-run the same command. Finished folds are read back from the
-  results JSON; an unfinished fold restarts from its latest checkpoint.
-  `tests/test_checkpoint_resume.py` checks that resuming from 50% gives exactly the
-  same weights as an uninterrupted run.
-* **Evaluate any checkpoint**: `scripts/eval_checkpoint.py model_weights/<run>/fold_S01/ckpt_050.pt`.
-* If early stopping ends training before 50% or 75% of `max_epochs`, the later
-  checkpoints are not written (there is no later training state to save).
+Two uses:
 
-**Excluded from checkpointing** (each is fitted in a single call and saved once to
-`model.joblib` per fold): `dummy`, `bp_lr` and `ts_lr` (scikit-learn logistic
-regression, lbfgs solver, including the C grid search), `bp_lda`, and `mdm`.
+* **Resume.** Re-run the same `scripts/run.py` command. Finished folds are read
+  back from `results/<run>.json`; an unfinished fold restarts from its latest
+  checkpoint. `tests/test_checkpoint_resume.py` checks, for EEGNet and the LR
+  models, that resuming from 50% gives exactly the same final weights as an
+  uninterrupted run.
+* **Compare training amounts.** Evaluate any set of files on their fold's test data:
+  `scripts/eval_checkpoint.py model_weights/<run>/fold_S01/*` prints balanced
+  accuracy, accuracy and macro F1 for the 25%, 50%, 75% and final models side by side.
+
+Notes:
+
+* If EEGNet's early stopping ends training before 50% or 75%, those later
+  checkpoints are not written (there is no later training state).
+* `EEGNet_final.pt` holds the best-validation weights, which can come from an
+  earlier epoch than the last checkpoint.
+* The logistic regression is trained with SGD instead of scikit-learn's one-call
+  lbfgs solver, because lbfgs cannot be paused and resumed. Both minimise the same
+  L2-regularised log loss.
+* Checkpoints are pickles (torch/joblib). Load only files this project wrote.
 
 ## Layout
 
@@ -109,13 +132,14 @@ src/config.py         config loader, seeding
 src/data/             hinss.py, gameemo.py (loaders + caches), common.py (EEGData)
 src/features.py       Welch band power, alpha asymmetry, OAS covariances
 src/transforms.py     channel scaler, subject-calibrated z-score, re-centering, EA, low-pass
-src/models/           classical.py (scikit-learn/pyRiemann), eegnet.py (PyTorch trainer)
+src/models/           classical.py (scikit-learn/pyRiemann), incremental.py (epoch-trained LR
+                      with checkpoints), eegnet.py (PyTorch trainer)
 src/checkpoint.py     checkpoint format, save/load, RNG capture
 src/pipeline.py       run config → inputs, folds, estimators
 src/evaluate.py       harness and permutation test
 src/metrics.py        fold metrics, summaries, recording-level vote
 src/inference.py      step 7 draft: StatePredictor with EMA smoothing + threshold
 scripts/              preprocess, run, eval_checkpoint, compare, results_table
-tests/                checkpoint resume test
+tests/                checkpoint resume test (EEGNet and LR)
 cache/ model_weights/ results/   generated (cache and weights are git-ignored)
 ```

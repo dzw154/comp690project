@@ -1,42 +1,37 @@
-"""Classical (non-iterative, single-fit) models.
+"""Classical models.
 
-Every estimator here is fitted in one call and cannot be paused and resumed in a
-meaningful way, so training checkpoints do not apply. Each fold's fitted model is
-saved once, after fitting, to model_weights/<run>/fold_XX/model.joblib.
+* ``bp_lr`` and ``ts_lr`` train their logistic regression by epochs
+  (``models/incremental.py``) and write 25/50/75% checkpoints.
+* ``dummy``, ``bp_lda`` and ``mdm`` are closed-form, single-call fits with no
+  training progression to checkpoint. Each fold's fitted model is saved once to
+  model_weights/<run>/fold_XX/<Model>_final.joblib.
 """
 from __future__ import annotations
 
 from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
 from sklearn.dummy import DummyClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import GridSearchCV, GroupKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from ..config import CFG
 from ..transforms import ChannelScaler, Flatten
+from .incremental import CheckpointedPipeline, EpochLogReg
 
 T = CFG["tuning"]
 
-
-def _lr():
-    return LogisticRegression(C=T["default_C"], max_iter=5000)
-
-
-def _tuned(pipe: Pipeline, tune: bool):
-    if not tune:
-        return pipe
-    return GridSearchCV(pipe, {"clf__C": T["C_grid"]}, cv=GroupKFold(n_splits=T["inner_folds"]),
-                        scoring="balanced_accuracy", n_jobs=-1)
+# File-name prefix per model: <name>_checkpoint_<p>%.<ext> and <name>_final.<ext>
+MODEL_NAMES = {"dummy": "Dummy", "bp_lr": "BandPowerLR", "bp_lda": "BandPowerLDA",
+               "ts_lr": "TangentSpaceLR", "mdm": "MDM", "eegnet": "EEGNet"}
 
 
 def make_dummy(**_):
     return Pipeline([("flat", Flatten()), ("clf", DummyClassifier(strategy="most_frequent"))])
 
 
-def make_bp_lr(tune: bool = False, **_):
+def make_bp_lr(tune: bool = False, fold_dir=None, meta=None, **_):
     """Input: band-power feature matrix (n, n_features)."""
-    return _tuned(Pipeline([("scale", StandardScaler()), ("clf", _lr())]), tune)
+    pipe = Pipeline([("scale", StandardScaler()), ("clf", EpochLogReg(C=T["default_C"]))])
+    return CheckpointedPipeline(pipe, MODEL_NAMES["bp_lr"], tune=tune, fold_dir=fold_dir, meta=meta)
 
 
 def make_bp_lda(**_):
@@ -44,7 +39,8 @@ def make_bp_lda(**_):
                      ("clf", LinearDiscriminantAnalysis(solver="lsqr", shrinkage="auto"))])
 
 
-def make_ts_lr(tune: bool = False, input_kind: str = "raw", channel_scale: bool = True, **_):
+def make_ts_lr(tune: bool = False, input_kind: str = "raw", channel_scale: bool = True,
+               fold_dir=None, meta=None, **_):
     """Tangent space + logistic regression. ``input_kind='cov'`` when covariances
     were precomputed (re-centering variant); otherwise raw windows go in."""
     from pyriemann.estimation import Covariances
@@ -55,8 +51,10 @@ def make_ts_lr(tune: bool = False, input_kind: str = "raw", channel_scale: bool 
         if channel_scale:
             steps.append(("chscale", ChannelScaler()))
         steps.append(("cov", Covariances(estimator="oas")))
-    steps += [("ts", TangentSpace(metric="riemann")), ("scale", StandardScaler()), ("clf", _lr())]
-    return _tuned(Pipeline(steps), tune)
+    steps += [("ts", TangentSpace(metric="riemann")), ("scale", StandardScaler()),
+              ("clf", EpochLogReg(C=T["default_C"]))]
+    return CheckpointedPipeline(Pipeline(steps), MODEL_NAMES["ts_lr"], tune=tune,
+                                fold_dir=fold_dir, meta=meta)
 
 
 def make_mdm(input_kind: str = "raw", channel_scale: bool = True, **_):

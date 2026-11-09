@@ -10,10 +10,10 @@ planned ``max_epochs`` and holds everything needed to
   the fitted train-only channel scaler, and which fold (test subject/session)
   and run configuration it belongs to.
 
-``final.pt`` is written when training ends (early stop or max_epochs) and holds
+``EEGNet_final.pt`` is written when training ends (early stop or max_epochs) and holds
 the best-validation weights plus the same metadata; it is what inference loads.
 
-Layout:  model_weights/<run_name>/fold_XX/{ckpt_025.pt, ckpt_050.pt, ckpt_075.pt, final.pt}
+Layout:  model_weights/<run_name>/fold_XX/EEGNet_checkpoint_{25,50,75}%.pt, EEGNet_final.pt
 """
 from __future__ import annotations
 
@@ -29,8 +29,13 @@ def checkpoint_epochs(max_epochs: int, fractions: list[float]) -> dict[int, floa
     return {max(1, int(round(f * max_epochs))): f for f in fractions}
 
 
-def ckpt_name(fraction: float) -> str:
-    return f"ckpt_{int(round(fraction * 100)):03d}.pt"
+def ckpt_name(model_name: str, fraction: float, ext: str = ".pt") -> str:
+    """e.g. EEGNet_checkpoint_25%.pt"""
+    return f"{model_name}_checkpoint_{int(round(fraction * 100))}%{ext}"
+
+
+def final_name(model_name: str, ext: str = ".pt") -> str:
+    return f"{model_name}_final{ext}"
 
 
 def capture_rng(loader_gen: torch.Generator | None = None) -> dict:
@@ -63,6 +68,7 @@ def load(path: Path) -> dict:
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
-def latest_resumable(fold_dir: Path) -> Path | None:
-    ckpts = sorted(fold_dir.glob("ckpt_*.pt"))
+def latest_resumable(fold_dir: Path, model_name: str, ext: str = ".pt") -> Path | None:
+    ckpts = sorted(fold_dir.glob(f"{model_name}_checkpoint_*%{ext}"),
+                   key=lambda p: int(p.stem.rsplit("_", 1)[1].rstrip("%")))
     return ckpts[-1] if ckpts else None

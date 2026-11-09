@@ -28,9 +28,12 @@ class StatePredictor:
             import joblib  # only load files this project wrote
 
             obj = joblib.load(path)
-            self.model, run = obj["estimator"], obj["run"]
-            self.input_kind, self.ch_names, self.sfreq = obj["input_kind"], obj["ch_names"], obj["sfreq"]
-            self.class_names = obj["class_names"]
+            info = obj["meta"] if obj.get("kind") == "epoch_logreg" else obj
+            self.model = obj["pipeline"] if obj.get("kind") == "epoch_logreg" else obj["estimator"]
+            run = info["run"]
+            self.input_kind = info["input_kind"]
+            self.ch_names, self.sfreq = info["ch_names"], info["sfreq"]
+            self.class_names = info["class_names"]
         else:
             from . import checkpoint as ck
             from .models.eegnet import EEGNetClassifier
@@ -38,7 +41,8 @@ class StatePredictor:
             st = ck.load(path)
             self.model = EEGNetClassifier(n_classes=st["hparams"]["n_outputs"]).load_state(st)
             run, self.input_kind = st["meta"]["run"], "raw"
-            self.ch_names, self.sfreq, self.class_names = None, None, None
+            self.ch_names, self.sfreq = st["meta"].get("ch_names"), st["meta"].get("sfreq")
+            self.class_names = st["meta"].get("class_names")
         if run.get("scaling") == "subject-calibrated" or run.get("align"):
             raise NotImplementedError("calibration-based models need a calibration step first")
         self.dataset, self.no_gamma = run["dataset"], run.get("no_gamma", False)

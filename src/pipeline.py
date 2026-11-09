@@ -28,7 +28,7 @@ from .models import classical
 from .transforms import lowpass, per_group_euclidean_align, per_group_recenter, per_group_zscore
 
 MODELS = ["dummy", "bp_lr", "bp_lda", "ts_lr", "mdm", "eegnet"]
-ITERATIVE = {"eegnet"}  # models with resumable training checkpoints
+ITERATIVE = {"eegnet", "bp_lr", "ts_lr"}  # models with resumable 25/50/75% checkpoints
 SCHEMES = ["cross_session", "loso"]
 SCALINGS = ["train-only", "subject-calibrated"]
 
@@ -146,14 +146,18 @@ def make_folds(cfg: RunConfig, data: EEGData) -> list[dict]:
 def make_estimator(cfg: RunConfig, input_kind: str, n_classes: int, fold_dir=None, fold=None):
     tune = cfg.scheme == "loso"
     chan_scale = cfg.scaling == "train-only"
+    meta = {"run": cfg.to_dict(), "run_name": cfg.name,
+            "fold": {k: fold[k] for k in ("id", "test_subject", "test_session")} if fold else None}
+    fold_dir = str(fold_dir) if fold_dir else None
     if cfg.model == "dummy":
         return classical.make_dummy()
     if cfg.model == "bp_lr":
-        return classical.make_bp_lr(tune=tune)
+        return classical.make_bp_lr(tune=tune, fold_dir=fold_dir, meta=meta)
     if cfg.model == "bp_lda":
         return classical.make_bp_lda()
     if cfg.model == "ts_lr":
-        return classical.make_ts_lr(tune=tune, input_kind=input_kind, channel_scale=chan_scale)
+        return classical.make_ts_lr(tune=tune, input_kind=input_kind, channel_scale=chan_scale,
+                                    fold_dir=fold_dir, meta=meta)
     if cfg.model == "mdm":
         return classical.make_mdm(input_kind=input_kind, channel_scale=chan_scale)
     if cfg.model == "eegnet":
@@ -163,8 +167,5 @@ def make_estimator(cfg: RunConfig, input_kind: str, n_classes: int, fold_dir=Non
         drop = E["dropout_loso"] if cfg.scheme == "loso" else E["dropout_cross_session"]
         return EEGNetClassifier(
             n_classes=n_classes, drop_prob=drop, max_epochs=cfg.max_epochs or E["max_epochs"],
-            seed=cfg.seed, channel_scale=chan_scale,
-            fold_dir=str(fold_dir) if fold_dir else None,
-            meta={"run": cfg.to_dict(), "run_name": cfg.name,
-                  "fold": {k: fold[k] for k in ("id", "test_subject", "test_session")} if fold else None})
+            seed=cfg.seed, channel_scale=chan_scale, fold_dir=fold_dir, meta=meta)
     raise ValueError(cfg.model)
