@@ -102,6 +102,40 @@ class CheckpointedPipeline(BaseEstimator, ClassifierMixin):
         joblib.dump(state, tmp)
         tmp.replace(path)
 
+    def _search_C(self, pipe: Pipeline, X, y, groups) -> dict:
+        """Inner GroupKFold by subject over the C grid. The preprocessing steps do
+        not depend on C, so they are fitted once per inner split and shared by every
+        C value (6x fewer tangent-space fits than a plain GridSearchCV)."""
+        from joblib import Parallel, delayed
+        from sklearn.metrics import balanced_accuracy_score
+
+        grid = CFG["tuning"]["C_grid"]
+        n_splits = min(CFG["tuning"]["inner_folds"], len(np.unique(groups)))
+        clf_name, clf_proto = pipe.steps[-1]
+
+        def one_split(tr, va):
+            pre = clone(pipe[:-1])
+            try:
+                Xtr = pre.fit_transform(X[tr], y[tr])
+                Xva = pre.transform(X[va])
+            except ValueError:  # e.g. a numerically non-PD covariance in this split
+                return [np.nan] * len(grid)
+            scores = []
+            for C in grid:
+                clf = clone(clf_proto).set_params(C=C).fit(Xtr, y[tr])
+                scores.append(balanced_accuracy_score(y[va], clf.predict(Xva)))
+            return scores
+
+        splits = list(GroupKFold(n_splits=n_splits).split(X, y, groups))
+        res = Parallel(n_jobs=min(len(splits), CFG["tuning"].get("n_jobs", 4)))(
+            delayed(one_split)(tr, va) for tr, va in splits)
+        mean = np.nanmean(np.array(res, dtype=float), axis=0)
+        best = grid[int(np.nanargmax(mean))]
+        if self.verbose:
+            print(f"  [{self.model_name}] C search {{c: round(float(m), 3) for c, m in zip(grid, mean)}} -> C={best}",
+                  flush=True)
+        return {f"{clf_name}__C": best}
+
     def fit(self, X, y, groups=None):
         final = self._path("final") if self.fold_dir else None
         if final is not None and final.exists():
@@ -127,13 +161,8 @@ class CheckpointedPipeline(BaseEstimator, ClassifierMixin):
         else:
             pipe = clone(self.pipeline)
             if self.tune and groups is not None:
-                n_splits = min(CFG["tuning"]["inner_folds"], len(np.unique(groups)))
-                gs = GridSearchCV(pipe, {f"{pipe.steps[-1][0]}__C": CFG["tuning"]["C_grid"]},
-                                  cv=GroupKFold(n_splits=n_splits), scoring="balanced_accuracy",
-                                  n_jobs=CFG["tuning"].get("n_jobs", 4), refit=False)
-                gs.fit(X, y, groups=groups)
-                self.best_params_ = gs.best_params_
-                pipe.set_params(**gs.best_params_)
+                self.best_params_ = self._search_C(pipe, X, y, groups)
+                pipe.set_params(**self.best_params_)
             else:
                 self.best_params_ = None
             Xt = pipe[:-1].fit_transform(X, y)
