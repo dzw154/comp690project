@@ -162,3 +162,10 @@ scripts/              preprocess, run, eval_checkpoint, compare, results_table
 tests/                checkpoint resume test (EEGNet and LR)
 cache/ model_weights/ results/   generated (cache and weights are git-ignored)
 ```
+
+
+## TODO
+ML model accuracy is too low
+ - Generalize the valence measurements (add other datasets to check)
+ - Need to investigate model response time
+Look into how to reconcile two datasets
