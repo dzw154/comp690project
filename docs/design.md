@@ -4,7 +4,25 @@
 
 Define the architecture, component responsibilities, data workflow, technology stack, and evaluation approach for an EEG-driven assistant that supports sustained productivity through adaptive workflows.
 
-For dashboard screens, user stories, and interactive demonstration flows, see the [Dashboard User Stories and User Flow](dashboard-user-flow.md).
+For dashboard screens, user stories, and interactive demonstration flows, see the [Dashboard User Stories and User Flow](dashboard-user-flow.md). Record shapes, label maps, window cadence and the API are frozen in the [Data Model Contract v0.3](Data%20Model%20Contract.md); where this document and the contract disagree, the contract wins.
+
+## Implementation Status (Dec 7, 2026)
+
+| Requirement | Status | Where |
+| --- | --- | --- |
+| P0-1 Separate pipelines | Done. Separate loaders, caches, label maps and models; raw signals are never merged | `src/data/`, `config.yaml` |
+| P0-2 Subject-aware evaluation | Done. Leave-one-subject-out; tuning, calibration and early stopping inside training subjects | `src/pipeline.py`, `src/evaluate.py` |
+| P0-3 Prerecorded replay | Done (MVP). Start, pause, resume, end; source IDs, timestamps and model versions on every prediction | `backend/` |
+| P0-4 Joint-state interpretation | Done. Rule table below; every joint state is `simulation=true` | `backend/engine.py` |
+| P0-5 Controlled adaptation | Done. Confidence gate, signal quality, stale-input bridge, persistence, cooldowns, preferences | `backend/engine.py` |
+| P0-6 Demonstrable actions | Done. In-app focus mode; dismissible break suggestion with a concrete activity and an optional browser notification | `backend/`, `frontend/` |
+| P0-7 User control | Done. Pause, automation toggle, per-category toggles, manual focus override | `frontend/`, `backend/` |
+| P0-8 Traceable execution | Partial. Event log and idempotency keys per session; **in memory only** (lost on restart) | `backend/engine.py` |
+| P0-9 Measurable performance | Partial. Classifier metrics done (`docs/model_results.md`); runtime latency and expected-action matching in the session summary; trigger precision/recall over scenarios and resource use not yet reported | `scripts/`, `backend/` |
+| P1-1 Slack | Not started | |
+| P1-4 Model comparisons | Done. Band power + LR/LDA/RF/SVM, Riemannian, EEGNet, ShallowNet | `src/models/` |
+
+Deferred from the original design (not needed for the MVP): PostgreSQL, Redis, Celery workers, the outbox dispatcher, Docker Compose, and a frozen model-artifact manifest. The MVP runs as one FastAPI process plus the Next.js dashboard.
 
 ## Problem Statement
 
@@ -117,7 +135,7 @@ The diagram shows the main forward flow. Replay continues independently of dashb
 ```mermaid
 flowchart LR
     H["Hinss recordings<br/>Task-condition labels"] --> HS["Split by participant"]
-    G["GAMEEMO recordings<br/>Participant valence ratings"] --> GS["Split by participant"]
+    G["GAMEEMO recordings<br/>Game-based valence labels"] --> GS["Split by participant"]
     HS --> WP["Workload preprocessing<br/>and feature extraction"]
     GS --> EP["Emotion preprocessing<br/>and feature extraction"]
     WP --> WT["Train and select workload model<br/>Training partitions only"]
@@ -132,13 +150,14 @@ Split participants before generating training and evaluation windows. Fit learne
 
 ### Runtime and Accuracy
 
-Start with CPU-based feature extraction and a linear classifier or SVM. A neural model is optional and must justify its additional training and runtime cost. Use an initial two-second window and a one-second stride only where continuous recordings support it. Never create windows across trial boundaries or concatenate independent trials as if they were continuous. Reset temporal state at discontinuities unless a scenario explicitly defines a synthetic transition.
+Start with CPU-based feature extraction and a linear classifier or SVM. A neural model is optional and must justify its additional training and runtime cost. **Both pipelines use a two-second window with a two-second hop** (Hinss is distributed as back-to-back two-second epochs; GAMEEMO uses the same cadence so one workload and one emotion prediction fill each two-second scenario interval). Never create windows across trial boundaries or concatenate independent trials as if they were continuous. Reset temporal state (score smoothing, persistence) at discontinuities unless a scenario explicitly defines a synthetic transition.
 
 | Parameter | Initial setting or target | Interpretation |
 | --- | --- | --- |
-| Confidence gate | At least 0.70 for each model | Use validation-calibrated probabilities; otherwise treat outputs as scores and tune a score threshold. |
+| Confidence gate | 0.70 for every scenario | Chosen from offline coverage, not from replays: at 0.70 the binary workload model keeps 51% of windows at 0.75 balanced accuracy and the calibrated valence model keeps 57% at 0.83. |
+| Score smoothing | EMA, alpha 0.3, per track | Reset at a new recording and after a rejected window. |
 | Pairing tolerance | At most one configured stride | Compare scenario timestamps, not unrelated original recording clocks. |
-| Stale input limit | Two configured strides | Missing, invalid, or older input produces `unknown` and resets the pending transition. |
+| Stale input limit | Two intervals | A missing or invalid input reuses the last valid label for up to two intervals (so one rejected GAMEEMO window does not reset persistence); longer gaps produce `unknown` and reset the pending transition. |
 | Entry persistence | 30 seconds of qualifying scenario time | Reduce reactions to short-lived predictions; overlapping windows are not independent evidence. |
 | Exit persistence | 10 seconds of valid alternative state | Reduce state oscillation; missing data causes immediate abstention. |
 | Intervention cooldown | Five minutes per action category | Prevent repeated suggestions; a new action also requires a qualifying state transition. |
@@ -154,15 +173,15 @@ Classifier quality is evaluated separately for each dataset. Prioritize macro F1
 
 #### Dataset adapters and preprocessing
 
-Each adapter reads files, channel names, sampling metadata, participant IDs, sessions, trials, and labels. The workload adapter maps the selected task conditions to low, medium, and high workload proxies; resting-state data remains separate from the three task classes. The project must pin the exact Hinss release and inspect its available sessions before implementation. See the [Hinss2021 dataset documentation](https://moabb.neurotechx.com/docs/generated/moabb.datasets.Hinss2021.html).
+Each adapter reads files, channel names, sampling metadata, participant IDs, sessions, trials, and labels. The workload adapter reads the authors' preprocessed MATB-II epochs (`sourcedata/P??/S{1,2}/eeg/*_MATB{easy,med,diff}.set`, 61 channels, 250 Hz) and maps easy, medium and difficult to low, medium and high workload proxies; resting-state data and the unlabeled session 3 are not used as classes. A binary high-versus-rest model (labels `not_high` / `high`) is also trained and is the **runtime workload model** (contract v0.3), because the joint-state rule only distinguishes high from not high and the binary model is markedly better at that (0.67 vs 0.51 balanced accuracy). See the [Hinss2021 dataset documentation](https://moabb.neurotechx.com/docs/generated/moabb.datasets.Hinss2021.html).
 
-The emotion adapter uses participant SAM valence ratings rather than automatically assigning labels from game names. Define the positive/negative threshold and treatment of midpoint ratings before evaluation. GAMEEMO supplies 14-channel recordings and participant arousal/valence ratings; these support valence classification but do not directly label frustration or exhaustion. See the [GAMEEMO dataset record](https://data.mendeley.com/datasets/b3pn4kwpmn/3).
+**Decision (v0.2): valence labels are game-based**, because GAMEEMO's SAM ratings exist only as scanned forms: G1 boring and G3 horror are negative, G2 calm and G4 funny are positive (arousal, evaluation only: G1 and G2 low, G3 and G4 high). This makes the label a property of the stimulus, not of the participant's rating, and must be stated as a limitation; transcribing the SAM forms remains an open option. The adapter band-passes 1–45 Hz (zero-phase, offline), cuts two-second windows inside each game, and rejects windows above 150 µV peak-to-peak; participants losing more than half their windows are excluded (20 of 28 remain). GAMEEMO supplies 14-channel recordings; these support valence classification but do not directly label frustration or exhaustion. See the [GAMEEMO dataset record](https://data.mendeley.com/datasets/b3pn4kwpmn/3).
 
 Use MNE-Python, SciPy, and NumPy for dataset-specific filtering, referencing, windowing, signal-quality checks, and spectral features. Candidate features include per-channel log band power and relative band power. Retain each dataset's native channel configuration. Mark unusable windows invalid rather than assigning a cognitive label. Use causal or explicitly bounded-window processing for replay; disclose any offline preprocessing that used future samples, since it limits real-time claims.
 
 #### Classifiers and model artifacts
 
-Each classifier returns a label, class scores or calibrated probabilities, quality status, and model version. A versioned artifact bundles the classifier, fitted transforms, expected channels and sampling rate, label map, feature definition, and training configuration. Reject incompatible input instead of silently changing feature dimensions.
+Each classifier returns a label, class scores or calibrated probabilities, quality status, and model version. Implemented model families: majority-class dummy; log band power with logistic regression, shrinkage LDA, random forest or RBF SVM; Riemannian tangent space with logistic regression and MDM; EEGNet and ShallowFBCSPNet. Evaluation trains one model per held-out subject (leave-one-subject-out), and each fold model is saved with its fitted transforms, channel names, sampling rate, class names, run configuration and a settings fingerprint (`model_weights/<run>/fold_SXX/`). Replay scores subject X only with the fold model that never saw X. `src.inference.StatePredictor` rejects incompatible input (wrong channels or window shape) instead of silently changing feature dimensions. A frozen artifact manifest for use outside this repo is deferred.
 
 Use subject-grouped validation to select the model and calibration procedure. The engine checks each model's confidence separately; it does not multiply confidences into a claimed probability of exhaustion or assume the two outputs are statistically independent.
 
@@ -170,7 +189,7 @@ Use subject-grouped validation to select the model and calibration procedure. Th
 
 A scenario manifest names the two source recordings, their valid segments, pairing offsets, replay speed, expected policy intervals, and a reproducible seed if sampling is used. Every joint event includes `simulation=true` and preserves both source participant IDs. The scenario identifier is not a real participant identifier.
 
-Maintain interval sequence numbers and bounded buffering for out-of-order inference results. Process a complete interval once. When an interval times out, record an unknown state; late results may be retained for analysis but cannot retroactively trigger an expired action. Accelerated replay uses simulated adapters so it cannot generate external actions at accelerated speed.
+Maintain interval sequence numbers. In the MVP, inference runs synchronously inside the session's replay loop, so results cannot arrive out of order; bounded buffering becomes necessary only if inference moves to separate workers. Process a complete interval once. When an interval times out, record an unknown state; late results may be retained for analysis but cannot retroactively trigger an expired action. Accelerated replay uses simulated adapters so it cannot generate external actions at accelerated speed.
 
 #### State interpretation and action policy
 
@@ -178,13 +197,13 @@ Maintain interval sequence numbers and bounded buffering for out-of-order infere
 | --- | --- | --- | --- |
 | High | Positive | Possible productive focus | Enable the configured in-app focus mode; avoid a break prompt solely because workload is high. |
 | High | Negative | Possible overload or frustration | Offer a dismissible micro-break after the persistence requirement. |
-| Low or medium | Positive | Ordinary working state | No automatic intervention. |
-| Low or medium | Negative | Negative affect with unclear cause | Display the estimate; no automatic break based only on valence. |
+| Low, medium, or not high | Positive | Ordinary working state | No automatic intervention. |
+| Low, medium, or not high | Negative | Negative affect with unclear cause | Display the estimate; no automatic break based only on valence. |
 | Any missing, stale, invalid, or low-confidence input | Any | Unknown | Suppress new interventions and explain the missing evidence. |
 
 For each complete interval, the engine applies quality and confidence gates, determines the candidate state, and advances its duration using scenario time. A qualifying transition produces a proposed action. The policy then checks enabled actions, user pause state, cooldown, action expiry, and whether that desired state is already active.
 
-Persist the transition and action intent in one transaction. Serialize updates for each replay session using a database lock and sequence check. Retain the current state, candidate state, candidate start time, latest processed interval, and cooldown expiry. Missing intervals reset candidate persistence so disconnected evidence cannot accumulate into a sustained state.
+In the MVP, each session is owned by one in-process engine, which serializes its updates; the event log lives in memory. With the deferred database, persist the transition and action intent in one transaction and serialize updates for each replay session using a database lock and sequence check. Retain the current state, candidate state, candidate start time, latest processed interval, and cooldown expiry. Missing intervals reset candidate persistence so disconnected evidence cannot accumulate into a sustained state.
 
 Actions have bounded lifetimes. When evidence becomes unknown, existing focus changes expire according to their configured lifetime; they are not renewed. Manual changes override assistant-managed settings. Restoration should occur only if the current setting still matches the value written by the assistant.
 
@@ -192,7 +211,7 @@ Actions have bounded lifetimes. When evidence becomes unknown, existing focus ch
 
 The P0 adapters create a dashboard break suggestion or update the application's own focus setting. Operating-system notification suppression is outside P0. Optional Slack integration uses the authenticated user's profile API and an expiring neutral status such as “Focusing”; it does not publish inferred emotional state. Slack status updates require a suitable user token and `users.profile:write` scope, as documented in [users.profile.set](https://docs.slack.dev/reference/methods/users.profile.set/).
 
-A dispatcher reads pending outbox rows and submits action IDs to Celery. Workers fetch the persisted request, recheck freshness and user controls, and atomically claim execution. Use a unique key derived from session, transition, and action type. Record pending, running, succeeded, failed, expired, cancelled, or uncertain status.
+**MVP:** in-app actions are executed by scheduled jobs inside the session engine (pending → running → succeeded, with expiry and cooldown); no external adapter exists yet. **Deferred design for external adapters:** a dispatcher reads pending outbox rows and submits action IDs to Celery. Workers fetch the persisted request, recheck freshness and user controls, and atomically claim execution. Use a unique key derived from session, transition, and action type. Record pending, running, succeeded, failed, expired, cancelled, or uncertain status.
 
 Use bounded retries with backoff for transient failures. A retry must reuse the same logical action ID. Celery supports configurable acknowledgement and retry behavior, but tasks still require application-level idempotency; see the [Celery task guidance](https://docs.celeryq.dev/en/stable/userguide/tasks.html). If an external request times out after a possible success, reconcile the remote desired state when possible instead of blindly repeating a non-idempotent action. Do not claim exactly-once external execution.
 
@@ -204,6 +223,8 @@ The dashboard displays workload and valence estimates, confidence, signal validi
 
 ### Data Contracts and Storage
 
+The authoritative field list is the [Data Model Contract v0.3](Data%20Model%20Contract.md). Summary:
+
 | Record | Required fields |
 | --- | --- |
 | Prediction | Event ID, replay session, scenario interval, source dataset and participant, recording and window IDs, source timestamps, scenario timestamps, model and preprocessing versions, label, score vector, confidence type, signal quality. |
@@ -212,24 +233,24 @@ The dashboard displays workload and valence estimates, confidence, signal validi
 | Action outcome | Action ID, attempt number, start and finish times, result, error category, optional external reference. |
 | Session configuration | Scenario manifest, replay speed, model versions, thresholds, action preferences, pause state. |
 
-Store raw EEG and model artifacts in local versioned directories; queues carry references and compact metadata rather than raw arrays. Store predictions, configurations, state transitions, the action ledger, and outbox in PostgreSQL. Use unique constraints for event IDs and action keys. Keep credentials outside the repository and redact them from logs. Raw EEG stays local in the initial design.
+Store raw EEG and model artifacts in local versioned directories (`cache/`, `model_weights/`, `results/`). **MVP:** sessions, events and actions are held in memory by the FastAPI process and are lost on restart. **Deferred:** store predictions, configurations, state transitions, the action ledger, and outbox in PostgreSQL; queues carry references and compact metadata rather than raw arrays. Use unique constraints for event IDs and action keys. Keep credentials outside the repository and redact them from logs. Raw EEG stays local in the initial design.
 
 ## Tech Stack
 
-| Area | Proposed technology | Role |
-| --- | --- | --- |
-| EEG processing | Python, MNE-Python, SciPy, NumPy | Dataset loading, signal processing, windowing, and features. |
-| Model development | Scikit-learn | Initial classifiers, grouped evaluation, and calibration. |
-| Optional deep learning | PyTorch | Additional models if feature-based baselines justify expansion. |
-| Backend API | FastAPI, Pydantic | Validated contracts, session controls, REST, and SSE. |
-| Background execution | Celery | Asynchronous inference and action jobs. |
-| Messaging | Redis | Celery broker and best-effort dashboard event fan-out. |
-| Persistent storage | PostgreSQL, SQLAlchemy, Alembic | Durable events, policy state, action ledger, and schema migrations. |
-| Frontend | Next.js, React, TypeScript, Tailwind CSS | Dashboard and user controls. |
-| Visualization | Recharts | State timelines, confidence, and historical summaries. |
-| External integration | Slack Web API | Optional expiring status updates. |
-| Local deployment | Docker Compose | Reproducible API, workers, frontend, Redis, and database services. |
-| Monitoring | Structured logs and application metrics | Latency, failures, queues, signal quality, and interventions. |
+| Area | Technology | Role | Status |
+| --- | --- | --- | --- |
+| EEG processing | Python 3.14, MNE-Python, SciPy, NumPy | Dataset loading, signal processing, windowing, and features. | In use |
+| Model development | Scikit-learn, pyRiemann | Classifiers, grouped evaluation, and calibration. | In use |
+| Deep learning | PyTorch, braindecode (EEGNet, ShallowFBCSPNet) | Compared against the feature-based baselines. CPU, CUDA/ROCm, or Apple `mps`. | In use |
+| Backend API | FastAPI, Pydantic, uvicorn | Session controls, REST, and SSE. | In use (MVP) |
+| Background execution | Celery | Asynchronous inference and action jobs. | Deferred |
+| Messaging | Redis | Celery broker and best-effort dashboard event fan-out. | Deferred (SSE is served from memory) |
+| Persistent storage | PostgreSQL, SQLAlchemy, Alembic | Durable events, policy state, action ledger, and schema migrations. | Deferred (in memory) |
+| Frontend | Next.js, React, TypeScript, Tailwind CSS | Dashboard and user controls. | In use |
+| Visualization | Recharts | State timelines, confidence, and historical summaries. | In use |
+| External integration | Slack Web API | Optional expiring status updates. | Not started (P1) |
+| Local deployment | Docker Compose | Reproducible services. | Deferred (two local commands, see below) |
+| Monitoring | Structured logs, `/health`, session-summary latency | Latency, failures, signal quality, and interventions. | Partial |
 
 Pin dependency versions in lockfiles during implementation. Training runs outside the request path; deployment loads exported model artifacts. A GPU is optional for model development, not a prerequisite for the baseline prototype.
 
@@ -245,9 +266,13 @@ Use held-out participants, preferably leave-one-subject-out or grouped outer fol
 | Balanced accuracy | Mean recall across classes | Summarizes performance under class imbalance. |
 | Per-class precision and recall | Include a confusion matrix and class support | Reveals errors such as missing high workload or overpredicting negative valence. |
 | Overall accuracy | Correct predictions divided by all labeled predictions | Familiar secondary measure; interpret alongside imbalance-aware metrics. |
-| Calibration | Brier score and reliability plot for probabilistic models | Checks whether confidence supports threshold decisions. |
+| Calibration | Expected calibration error, Brier score and reliability plot | Checks whether confidence supports threshold decisions. |
+| Chance level | Majority-class dummy and a permutation test that shuffles labels per recording | Shows the result is above chance given block-level labels. |
+| High-workload precision and recall | "High" versus the rest (Hinss) | Precision drives false triggers; recall drives missed overload. |
 | Coverage and selective error | Fraction accepted by the confidence gate, plus error among accepted predictions | Shows the tradeoff between abstaining and making unreliable predictions. |
 | Subject variability | Per-subject results and participant-level confidence intervals | Exposes performance that depends heavily on particular participants. |
+
+How to reproduce and which metrics go into the report: [Model training and evaluation](MODEL_EVALUATION.md). Current numbers: [Model results](model_results.md).
 
 Report classifier metrics before confidence filtering as well as after filtering. Do not calculate a joint cognitive-state accuracy by multiplying the classifiers' accuracies: the datasets provide no shared ground truth for that claim.
 
@@ -275,7 +300,9 @@ The numeric objectives are provisional engineering goals. Use both deterministic
 
 ### Local deployment
 
-Run the frontend, FastAPI service, inference workers, action worker, Redis, and PostgreSQL with Docker Compose. Mount datasets read-only, load versioned model artifacts at startup, and persist the database on a local volume. Keep broker and database ports internal to the deployment; expose only the application interfaces needed locally.
+**MVP (implemented):** build the caches and train the models (`docs/MODEL_EVALUATION.md`), then run `python -m uvicorn backend.main:app --port 8000` from the repo root and `npm run dev` in `frontend/`. The backend picks the best complete leave-one-subject-out run per task from `results/` at startup (`/api/v1/health` reports which). See `backend/README.md`.
+
+**Deferred target:** run the frontend, FastAPI service, inference workers, action worker, Redis, and PostgreSQL with Docker Compose. Mount datasets read-only, load versioned model artifacts at startup, and persist the database on a local volume. Keep broker and database ports internal to the deployment; expose only the application interfaces needed locally.
 
 Start with one active replay session and bounded inference concurrency. Separate action jobs from inference jobs so external API delays do not consume the processing capacity needed for EEG. The outbox dispatcher periodically reconciles pending action intents. On restart, expire obsolete work and restore session state from the database; require replay to resume explicitly rather than unexpectedly executing old interventions.
 

@@ -11,3 +11,12 @@ results/*.txt
 .ipynb_checkpoints/
 results/*.json
 .venv-rocm/
+# machine-specific dataset paths (copy config.local.example.yaml)
+config.local.yaml
+.DS_Store
+.venv*/
+# working docs kept locally for now (to be cleaned up and added later)
+GUIDE.md
+docs/PROJECT_STATUS.md
+docs/E2E_EVALUATION.md
+docs/midterm_runs_2026-11-09.md

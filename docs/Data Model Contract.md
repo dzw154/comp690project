@@ -1,298 +1,297 @@
 # Data Model Contract
 
-Nov 9, 2026 · @Nicholas
+**Version 0.3 (as built)** · Dec 7, 2026 · @Nicholas
+v0.3 is additive over v0.2: the binary high-workload model is used at runtime and the workload label `not_high` is added. Supersedes v0.1 (Nov 9, 2026). Every statement here describes what the code in this repo does today, unless it is marked **Deferred** or **Open**.
 
 ## Purpose and scope
 
-This contract freezes the shapes of every record that flows from the Hinss and GAMEEMO datasets to the dashboard, so backend and frontend can build against fixtures now and swap in trained models later without schema changes. It refines the Data Contracts table in `docs/design.md` and the UI-facing table in `docs/dashboard-user-flow.md`; where they disagree, this document wins once approved.
+This contract fixes the shapes of every record that flows from the Hinss and GAMEEMO datasets to the dashboard, so the ML pipeline (`src/`), the replay API (`backend/`) and the dashboard (`frontend/`) stay consistent. It is the single source of truth: where `docs/design.md`, `docs/dashboard-user-flow.md` or a code comment disagrees with it, this document wins, and the other place is the bug.
 
-| Consumer | Uses this contract for | Can start now? |
+| Consumer | Implements | Code |
 | --- | --- | --- |
-| Backend (FastAPI, Pydantic, PostgreSQL) | Pydantic models, SQLAlchemy tables, Alembic migration 001, REST and SSE payloads | Yes, with a stub classifier that emits fixture predictions |
-| Frontend (Next.js, TypeScript) | TypeScript types, mock data provider, fixture scenarios | Yes, through the Mock demo mode |
-| ML (training and eval) | Model artifact manifest, label maps, the `Prediction` output shape | Yes; must export artifacts in the shape defined here |
+| ML (training, evaluation, inference) | Datasets, windows, label maps, model inputs/outputs, saved model layout | `src/`, `scripts/`, `config.yaml` |
+| Backend (FastAPI replay service) | Scenarios, runtime records, REST + SSE API, policy | `backend/` |
+| Frontend (Next.js dashboard) | TypeScript mirror of the runtime records; Mock demo and EEG replay providers | `frontend/src/lib/contract/types.ts`, `frontend/src/lib/provider/` |
 
-**Frozen now (v0.1):** identifiers, enums, record fields, units, timestamps, null rules, event envelope.
+**Frozen in v0.2:** identifiers, enums, record fields, units, timestamps, null rules, event envelope, window cadence, label maps, model input shapes, endpoint list.
+**Configuration, not contract:** numeric policy values (gate, persistence, cooldown, expiry). They travel as data in `Session.policy` and may change without a contract version bump.
 
-**Provisional until model eval:** numeric thresholds (confidence gate 0.70, 30 s entry, 10 s exit, 5 min cooldown), whether `confidence_type` is `calibrated_probability` or `score`, final GAMEEMO valence cut-off, and the `model_version` strings. These travel as data in configuration records, never as constants in code.
+### What changed in v0.3 (additive)
+
+- `workload_label` gains **`not_high`**, produced by the binary high-workload model (`hinss/workload_high`). Consumers that do not know it render it as "Not high".
+- The backend **prefers the binary model** for workload (it matches the joint-state rule, which only asks whether workload is high) and falls back to the 3-class model if no binary run exists (`NEUROASSIST_WORKLOAD_TASK`).
+- Trained-model scenarios use the **default 0.70 gate** (the 0.55 override is removed), justified by offline coverage: at 0.70 the binary workload model keeps 51% of windows at 0.75 balanced accuracy and the calibrated valence model keeps 57% at 0.83.
+- Trained-model scenarios replay Hinss **sub-6 ses-1** for workload.
+
+### What changed from v0.1
+
+| Topic | v0.1 said | v0.2 (implemented) |
+| --- | --- | --- |
+| Hinss source files | BIDS `.bdf` per subject-session | The authors' preprocessed EEGLAB epochs in `sourcedata/P??/S{1,2}/eeg/alldata_*_MATB{easy,med,diff}.set` |
+| Hinss window | Open question whether a 1 s stride is possible | Confirmed contiguous 2 s epochs; **2 s window, 2 s hop** |
+| GAMEEMO window | 2 s window, 1 s stride | **2 s window, 2 s hop** (one cadence for both datasets) |
+| GAMEEMO sampling rate | Assumed 128 Hz | Confirmed 128 Hz; the *preprocessed* CSVs are used |
+| Valence labels | Per-participant SAM ratings (transcription prerequisite) | **Game-based**: G1 boring + G3 horror = negative, G2 calm + G4 funny = positive. SAM transcription is deferred (see Open questions) |
+| Hinss units | V | **µV** in caches and model inputs (converted on load) |
+| Model artifact | `artifacts/<task>/<version>/manifest.json` | LOSO fold models under `model_weights/<run>/fold_SXX/` plus `results/<run>.json` (manifest: **Deferred**) |
+| Storage / messaging | PostgreSQL, Redis, Celery | **MVP: one FastAPI process, sessions in memory.** PostgreSQL / Redis / Celery are **Deferred** |
+| Mock sessions | Served by the backend | Mock demo runs **in the browser**; the backend only serves `eeg_replay` |
 
 ## Source datasets
 
-Both datasets are on disk in the project folder and were inspected file by file; the numbers below come from those files, not from the papers.
-
 | Property | Hinss2021 (workload) | GAMEEMO (emotion) |
 | --- | --- | --- |
-| Folder | `hinss dataset/` (BIDS 1.9.0, NEMAR deposit v1.1.0, 2026-10-14) | `Database for Emotion Recognition System ... GAMEEMO/GAMEEMO/` |
-| Participants | 15 (`sub-1` … `sub-15`) | 28 (`(S01)` … `(S28)`) |
-| Sessions per participant | 2 (`ses-1`, `ses-2`) | 1 session, 4 games (`G1` … `G4`) |
-| Recordings | 30 BDF files, one per subject-session | 112 recordings (28 × 4), each as raw and preprocessed, CSV and MAT |
-| Channels | 61 EEG, 10-20 montage, reference Fpz, all `status=good` | 14 EEG: AF3, AF4, F3, F4, F7, F8, FC5, FC6, O1, O2, P7, P8, T7, T8 |
-| Sampling rate | 250 Hz | 128 Hz (not stated in files; from the GAMEEMO record — confirm) |
-| Length per recording | 953.996 s (238,500 samples) | 38,252 samples ≈ 298.8 s |
-| Units | V (per `channels.tsv`) | µV-scale floats, unlabelled in CSV |
-| Labels | Per 2 s event: `rs` 30, `easy` 149, `medium` 149, `diff` 149 per session | Per game: SAM valence and arousal (9-point: 5 manikins plus the 4 dots between) plus five 1–10 ratings (satisfied, boring, horrible, calm, funny) |
-| Label storage | `*_events.tsv` (machine readable) | `SAM Ratings/G1.pdf` … `G4.pdf`, 112 scanned forms with circled answers (not machine readable) |
-| Demographics | `participants.tsv`: age 23.9 for everyone, sex and hand `n/a` | On each SAM form: gender, age, played before, memory association |
-| License | CC-BY-SA-4.0 | Mendeley Data record (check terms before redistribution) |
+| Files read | `sourcedata/P01…P15/S1,S2/eeg/alldata_sbjXX_sessY_MATB{easy,med,diff}.set` | `(S01)…(S28)/Preprocessed EEG Data/.csv format/SxxG{1-4}AllChannels.csv` |
+| Participants used | 15 × 2 sessions (session 3 is unlabeled; ignored) | 20 of 28. S14, S20–S23, S25, S26, S28 are excluded: > 50% of their windows fail the 150 µV peak-to-peak check |
+| Conditions used | MATB-II `easy`, `med`, `diff` only. Resting state (`RS`) is not a class | 4 games, ~5 min each |
+| Channels | 61 (EEGLAB `chanlocs` order), average reference | 14: AF3, AF4, F3, F4, F7, F8, FC5, FC6, O1, O2, P7, P8, T7, T8 |
+| Sampling rate | 250 Hz (a 128 Hz copy is cached for the deep models) | 128 Hz |
+| Preprocessing in this repo | None beyond V → µV (authors already filtered, re-referenced, ICA-cleaned) | Zero-phase FIR band-pass 1–45 Hz + 50 Hz notch over the whole recording (offline: uses future samples), then window rejection at > 150 µV peak-to-peak on any channel |
+| Windows per recording | 149 contiguous 2 s epochs per condition block (verified against `events.tsv`: 2.000 s onsets, no gaps) | 149 non-overlapping 2 s windows per game before rejection |
+| Cache | `cache/hinss/sub-XX_ses-Y_{250,128}hz.npz`: `X` (447, 61, 500 or 256) float32 µV, `condition`, `recording`, `order`, `start_s`, `ch_names`, `fp` | `cache/gameemo/sub-XX.npz`: `X` (n, 14, 256) float32 µV, `game`, `order`, `start_s`, `ch_names`, `fp`; `rejection_log.csv` |
 
-Findings that change the contract:
+Rules that every component relies on:
 
-- **Hinss event codes differ from the README.** Files use `diff=1, easy=2, medium=3, rs=4`; the README lists `rs=1, easy=2, medium=3, diff=4`. The contract keys on `trial_type` strings, never on numeric `value`.
-- **Each Hinss BDF is a concatenation of four condition blocks** in the order rs (0–60 s), easy (60–358 s), medium (358–656 s), diff (656–954 s). Block boundaries are discontinuities; no window may cross them.
-- **Hinss events are 2 s released epochs** (1.996 s, 500 samples, back to back). The window unit for workload is one epoch; the design's 1 s stride is only valid if epochs prove contiguous inside a block (open question).
-- **GAMEEMO labels need a transcription step.** SAM ratings exist only as PDFs, so a hand-entered `gameemo_sam_ratings.csv` (schema in the field dictionary) is a prerequisite for training and for any replay that shows ground truth.
-- **Game name is not the label.** G1 Train Sim World, G2 Unravel, G3 Slender, G4 Goat Simulator are stimulus IDs only; valence comes from each participant's SAM rating, as `design.md` requires.
-- `sourcedata/` (Hinss originals, including a session 3 per participant) and `Gameplays/*.mp4` are out of scope for runtime.
+- **The datasets are never merged.** Separate caches, features, models and predictors. `src/data/common.concat` refuses to stack windows from different datasets, channel sets or sampling rates. Workload and emotion meet only in the joint-state rule.
+- **No window crosses a block boundary.** Hinss: one window = one epoch inside one condition block. GAMEEMO: windows stay inside one game recording.
+- **Caches carry a settings fingerprint (`fp`).** A cache built under different preprocessing settings is rebuilt automatically.
+- Hinss event codes in the BIDS files differ from the README (`diff=1, easy=2, medium=3, rs=4`). The code keys on condition names, never on numeric values.
 
-## Canonical data model
+## Window cadence (frozen)
 
-Twelve records in two layers: offline records describe the datasets and models on disk; runtime records are written per replay session and are the only ones the API serves.
+| | Workload (Hinss) | Emotion (GAMEEMO) |
+| --- | --- | --- |
+| Window length | 2.0 s | 2.0 s |
+| Hop | 2.0 s | 2.0 s |
+| Model input, classical models | 61 × 500 (250 Hz) | 14 × 256 (128 Hz) |
+| Model input, deep models (EEGNet, ShallowNet) | 61 × 256 (128 Hz) | 14 × 256 (128 Hz) |
+| Units | µV | µV |
 
-&#91;embedded content: canonical data model · offline and runtime records\]
+`config.yaml: window` holds these values; `src/data/common.check_window` asserts them on every load, and `StatePredictor` rejects a window of any other shape. The replay scenario interval is also 2.0 s: one workload and one emotion prediction per interval.
 
-A prediction joins the two layers: it names the dataset window it scored and the model artifact that scored it. Each scenario interval pairs one workload and one emotion prediction into a joint state; a decision on that state creates at most one action, whose attempts and user responses are logged under it.
+## Label maps (frozen)
+
+| Task (model) | Source | Model class | Contract label |
+| --- | --- | --- | --- |
+| `workload` (3-class) | Hinss `MATBeasy` | `easy` | `low` |
+| | Hinss `MATBmed` | `medium` | `medium` |
+| | Hinss `MATBdiff` | `difficult` | `high` |
+| | Hinss `RS` | not a class | — |
+| `valence` (2-class) | GAMEEMO G1 (boring), G3 (horror) | `negative` | `negative` |
+| | GAMEEMO G2 (calm), G4 (funny) | `positive` | `positive` |
+| `workload_high` (2-class, **runtime default since v0.3**) | `easy` + `med` / `diff` | `not_high` / `high` | `not_high` / `high` |
+| `arousal` (2-class, evaluation only) | G1 + G2 / G3 + G4 | `low` / `high` | not used at runtime in v0.2 |
+| `game` (4-class, benchmark only) | G1…G4 | `boring`, `calm`, `horror`, `funny` | not used at runtime |
+
+Model class → contract label lives in `config.yaml: contract_labels`. The runtime emotion task is **valence**; "emotion" in runtime records always means valence.
 
 ## Field dictionary
 
-Conventions apply to every record: JSON keys are `snake_case`; scenario-relative times are seconds as floats with an `_s` suffix; wall-clock times are ISO 8601 UTC strings with an `_at` suffix; runtime IDs are prefixed ULIDs (`ses_`, `prd_`, `jst_`, `dec_`, `act_`, `rsp_`); dataset IDs are deterministic strings built from source names. Nullable means the key is always present with `null`, never omitted.
+Conventions apply to every record: JSON keys are `snake_case`; scenario-relative times are seconds as floats with an `_s` suffix; wall-clock times are ISO 8601 UTC strings with an `_at` suffix; runtime IDs are prefixed ULIDs (`ses_`, `prd_`, `jst_`, `dec_`, `act_`, `rsp_`); dataset IDs are deterministic strings built from source names. Nullable means the key is always present with `null`, never omitted. Additive optional fields may be absent in older payloads; consumers treat absent as `null`.
 
 ### Enumerations
 
 | Enum | Values | Notes |
 | --- | --- | --- |
-| `dataset_id` | `hinss2021`, `gameemo` |  |
-| `task` | `workload`, `emotion` | One model per task |
-| `workload_label` | `low`, `medium`, `high`, `unknown` | From Hinss `easy`, `medium`, `diff`; `rs` is never a class |
+| `dataset_id` | `hinss2021`, `gameemo` | |
+| `task` | `workload`, `emotion` | One predictor per task per track |
+| `workload_label` | `low`, `medium`, `high`, `not_high`, `unknown` | `low`/`medium`/`high` from the 3-class model; `not_high`/`high` from the binary model (v0.3). The joint-state rule only checks `high` |
 | `valence_label` | `positive`, `negative`, `unknown` | No `neutral`; uncertainty is `unknown` |
 | `joint_state` | `productive_focus`, `overload`, `ordinary_work`, `negative_unclear`, `unknown` | Display text: Possible productive focus, Possible overload or frustration, Ordinary working state, Negative affect with unclear cause, Unknown |
-| `quality` | `valid`, `invalid`, `missing` | `invalid` and `missing` force label `unknown` |
-| `confidence_type` | `calibrated_probability`, `score` | UI shows "Model confidence" or "Model score" |
-| `data_mode` | `eeg_replay`, `mock` |  |
-| `session_status` | `created`, `running`, `paused`, `completed`, `stopped`, `failed` |  |
-| `action_type` | `focus_mode`, `break_suggestion`, `slack_status` | `slack_status` is P1 |
-| `action_status` | `pending`, `running`, `succeeded`, `failed`, `expired`, `cancelled`, `uncertain` |  |
-| `decision_outcome` | `no_action`, `waiting`, `action_requested`, `suppressed` |  |
-| `suppression_reason` | `replay_paused`, `automation_off`, `category_disabled`, `cooldown`, `already_active`, `low_confidence`, `stale_input`, `invalid_input`, `manual_override` |  |
+| `quality` | `valid`, `invalid`, `missing` | `invalid` = window rejected in preprocessing; `missing` = no recording scheduled or recording ended. Both force label `unknown` |
+| `confidence_type` | `calibrated_probability`, `score` | `calibrated_probability` only for models calibrated on held-out training subjects (`bp_svm`, any `+cal` run); everything else is `score`. UI: "Model confidence" vs "Model score" |
+| `data_mode` | `eeg_replay`, `mock` | Backend accepts only `eeg_replay` |
+| `session_status` | `created`, `running`, `paused`, `completed`, `stopped`, `failed` | |
+| `action_type` | `focus_mode`, `break_suggestion`, `slack_status` | `slack_status` is P1, never emitted in v0.2 |
+| `action_status` | `pending`, `running`, `succeeded`, `failed`, `expired`, `cancelled`, `uncertain` | |
+| `decision_outcome` | `no_action`, `waiting`, `action_requested`, `suppressed` | |
+| `suppression_reason` | `replay_paused`, `automation_off`, `category_disabled`, `cooldown`, `already_active`, `low_confidence`, `stale_input`, `invalid_input`, `manual_override` | |
 | `user_response` | `pause_for_break`, `dismiss`, `turn_off_focus`, `unhelpful` | `unhelpful` is P1 |
+| `predictor` (scenario) | `model`, `stub` | `stub` = true label + seeded noise, never reported as accuracy |
 
-### Dataset layer (offline, read-only at runtime)
-
-| Record | Field | Type | Null | Notes |
-| --- | --- | --- | --- | --- |
-| Recording | `recording_id` | string | no | `hinss2021:sub-1:ses-1`, `gameemo:S01:G1` |
-|  | `dataset_id` | enum | no |  |
-|  | `source_participant_id` | string | no | `hinss2021:sub-1`, `gameemo:S01`; never shown as a real person |
-|  | `session_or_stimulus` | string | no | `ses-1`, `ses-2`, or `G1` … `G4` |
-|  | `file_path` | string | no | Relative to the dataset root |
-|  | `sampling_rate_hz` | number | no | 250 or 128 |
-|  | `n_samples` | integer | no | 238500 (Hinss), 38252 (GAMEEMO) |
-|  | `channels` | string\[\] | no | Native order from the file |
-| Segment | `segment_id` | string | no | `{recording_id}:{label}` e.g. `hinss2021:sub-1:ses-1:easy` |
-|  | `start_s`, `end_s` | number | no | Contiguous block; windows never cross its edges |
-|  | `source_label` | string | no | `rs`, `easy`, `medium`, `diff`, or `G1` … `G4` |
-|  | `target_label` | enum | yes | `workload_label` or `valence_label` after the label map; `null` for `rs` or excluded ratings |
-| Window | `window_id` | string | no | `{recording_id}:w{index:05d}` |
-|  | `segment_id` | string | no |  |
-|  | `start_s`, `end_s`, `start_sample` | number, number, integer | no | Source-recording time |
-| SAM rating | `source_participant_id`, `stimulus` | string | no | Primary key; transcribed from the PDFs |
-|  | `valence`, `arousal` | integer 1–9 | yes | `null` if unreadable |
-|  | `satisfied`, `boring`, `horrible`, `calm`, `funny` | integer 1–10 | yes |  |
-|  | `played_before`, `memory_association` | boolean | yes |  |
-|  | `gender`, `age` | string, integer | yes | Never sent to the frontend |
-|  | `transcribed_by`, `transcribed_at` | string, datetime | no | Audit trail for the manual step |
-
-### Runtime layer (PostgreSQL, API)
+### Runtime records (served by the API)
 
 | Record | Field | Type | Null | Notes |
 | --- | --- | --- | --- | --- |
-| Prediction | `event_id`, `session_id`, `seq` | string, string, integer | no | `seq` is per session, strictly increasing |
-|  | `task` | enum | no |  |
-|  | `interval_index` | integer | no | Scenario interval this window fills |
-|  | `scenario_start_s`, `scenario_end_s` | number | no |  |
-|  | `source` | object | no | `dataset_id`, `source_participant_id`, `recording_id`, `window_id`, `source_start_s`, `source_end_s`; all `null`-free in replay, a fixed `mock:*` ID in mock mode |
-|  | `label` | enum | no | `workload_label` or `valence_label` |
-|  | `scores` | map class→number | yes | `null` when quality is not `valid` |
-|  | `confidence`, `confidence_type` | number 0–1, enum | yes | `null` when quality is not `valid` |
-|  | `quality`, `quality_reason` | enum, string | no, yes |  |
-|  | `model_version`, `preprocessing_version` | string | no | `mock-0` in mock mode |
-|  | `produced_at` | datetime | no |  |
-| Joint state | `state_event_id`, `session_id`, `seq`, `interval_index` |  | no |  |
-|  | `workload_event_id`, `emotion_event_id` | string | yes | `null` when that input is missing |
-|  | `scenario_time_s` | number | no |  |
-|  | `candidate_state`, `confirmed_state` | enum | no | `joint_state` |
-|  | `candidate_since_s`, `qualifying_duration_s`, `required_duration_s` | number | yes | Drives the persistence countdown |
-|  | `unknown_reason` | string | yes | Plain language, shown in the UI |
-|  | `policy_version` | string | no |  |
-|  | `simulation` | boolean | no | Always `true` in v0.1 |
-| Decision | `decision_id`, `state_event_id`, `outcome`, `suppression_reason`, `reason_text` |  | reason nullable | One per interval that changes the explanation |
-| Action | `action_id`, `decision_id`, `action_type`, `status` |  | no |  |
-|  | `reason_text`, `desired_state` | string, object | no | e.g. `{"focus_mode": true}` |
-|  | `idempotency_key` | string | no | `{session_id}:{state_event_id}:{action_type}`, unique |
-|  | `created_at`, `expires_at`, `cooldown_until` | datetime | expires and cooldown nullable | Wall clock, not scenario time |
-|  | `allowed_responses` | enum\[\] | no | e.g. `["pause_for_break", "dismiss"]` |
-| Action outcome | `action_id`, `attempt`, `started_at`, `finished_at`, `result`, `error_category`, `external_ref` |  | finished, error, ref nullable |  |
-| User response | `response_id`, `action_id`, `response`, `responded_at` |  | no |  |
+| Session | `session_id`, `scenario_id`, `scenario_name` | string | no | |
+| | `data_mode`, `status` | enum | no | |
+| | `elapsed_s`, `duration_s`, `replay_speed` | number | no | Speed clamped to 0.25–8 |
+| | `simulation` | boolean | no | Always `true` |
+| | `preferences` | Preferences | no | `slack_enabled` forced `false` |
+| | `policy` | Policy | no | The values the engine actually uses (see Policy) |
+| | `model_versions`, `preprocessing_versions` | map task→string | no | Versions of the first track per task |
+| | `created_at`, `ended_at` | datetime | `ended_at` yes | |
+| Prediction | `event_id`, `session_id`, `seq`, `task`, `interval_index` | | no | `seq` per session, strictly increasing |
+| | `scenario_start_s`, `scenario_end_s` | number | no | 2 s apart |
+| | `source` | object | no | `dataset_id`, `source_participant_id` (`hinss2021:sub-9`, `gameemo:S03`), `recording_id` (`hinss2021:sub-9:ses-1`, `gameemo:S03:G4`), `window_id` (`hinss2021:sub-9:ses-1:diff:w00012`, `gameemo:S03:G4:w00005`), `source_start_s`, `source_end_s` (null only when no track is scheduled) |
+| | `label` | enum | no | `unknown` when quality is not `valid` or confidence < gate |
+| | `scores` | map class→number | yes | Smoothed (EMA) class scores; `null` when quality is not `valid` |
+| | `confidence`, `confidence_type` | number 0–1, enum | yes | `null` when quality is not `valid` |
+| | `quality`, `quality_reason` | enum, string | no, yes | Reason is plain language (e.g. "Model confidence 0.62 is below the 0.70 gate.") |
+| | `model_version` | string | no | `<run_name>@fold_SXX`, `stub-0`, or `none` |
+| | `preprocessing_version` | string | no | `<dataset>-prep-<run fingerprint>`, or `hinss-prep-0.1` / `gameemo-prep-0.1` for stubs |
+| | `produced_at` | datetime | no | |
+| Joint state | `state_event_id`, `session_id`, `seq`, `interval_index`, `scenario_time_s` | | no | |
+| | `workload_event_id`, `emotion_event_id` | string | yes | `null` when that input is `missing` |
+| | `candidate_state`, `confirmed_state` | joint_state | no | |
+| | `candidate_since_s`, `qualifying_duration_s`, `required_duration_s` | number | yes | Drive the persistence countdown; `null` when steady |
+| | `unknown_reason` | string | yes | Plain language |
+| | `policy_version`, `simulation` | string, boolean | no | `simulation` always `true` |
+| Decision | `decision_id`, `state_event_id`, `outcome`, `suppression_reason`, `reason_text`, `scenario_time_s` | | reason fields yes | One per interval whose explanation changes |
+| Action | `action_id`, `decision_id`, `action_type`, `status` | | no | |
+| | `reason_text`, `desired_state` | string, object | no | `{"focus_mode": true}` or `{"break_suggestion_visible": true}` |
+| | `idempotency_key` | string | no | `{session_id}:{state_event_id}:{action_type}` |
+| | `created_at`, `expires_at`, `cooldown_until` | datetime | expires yes | Wall clock (scaled by replay speed) |
+| | `allowed_responses` | enum[] | no | `["pause_for_break","dismiss"]` for a shown break, `["turn_off_focus"]` for active focus |
+| | `scenario_time_s` | number | no | For timeline markers |
+| | `error_category` | string | yes | |
+| | `suggestion` | string | yes | **Additive (v0.2).** Break activity, e.g. "Go for a 5-minute walk." (`backend/suggestions.py`, mirrored in `frontend/src/lib/mock/suggestions.ts`) |
+| User response | `response_id`, `action_id`, `response`, `responded_at` | | no | |
 | Preferences | `automatic_actions_enabled`, `focus_mode_enabled`, `break_suggestions_enabled`, `slack_enabled` | boolean | no | Defaults `true`, `true`, `true`, `false` |
+| Policy | `policy_version`, `confidence_gate`, `entry_persistence_s`, `exit_persistence_s`, `cooldown_s`, `break_expiry_s`, `focus_lifetime_s`, `stale_limit_intervals` | | no | Defaults below |
 
-## Model inference contract
+### Policy (configuration, `backend/settings.py`; mirrored by the mock in `frontend/src/lib/mock/fixtures.ts`)
 
-The backend calls each model through one interface, `predict(window) -> Prediction`, and a stub that returns fixture predictions implements it today. ML delivers real models as artifact folders whose `manifest.json` matches the shape below; the backend rejects an artifact whose channels, sampling rate or window length differ from the input instead of resampling silently.
-
-### Label maps (v0.1)
-
-| Task | Source value | Model class | Status |
-| --- | --- | --- | --- |
-| Workload | Hinss `easy` | `low` | Frozen |
-| Workload | Hinss `medium` | `medium` | Frozen |
-| Workload | Hinss `diff` | `high` | Frozen |
-| Workload | Hinss `rs` | not a class (kept as rest baseline) | Frozen |
-| Emotion | SAM valence 1–4 | `negative` | Provisional |
-| Emotion | SAM valence 5 | excluded from training | Provisional |
-| Emotion | SAM valence 6–9 | `positive` | Provisional |
-
-### Model input
-
-| Field | Workload model | Emotion model |
+| Key | Default | Meaning |
 | --- | --- | --- |
-| Array shape | 61 channels × 500 samples | 14 channels × 256 samples (2 s at 128 Hz) |
-| Channel order | As listed in the artifact's `expected_channels` | As listed in `expected_channels` |
-| Units | V | µV |
-| Window | One 2 s Hinss epoch | 2 s window, 1 s stride, inside one game recording |
+| `policy_version` | `policy-0.1` | |
+| `confidence_gate` | 0.70 (a scenario may override; the shipped scenarios do not) | Prediction label is `unknown` below it |
+| `entry_persistence_s` | 30 | Qualifying scenario time to confirm `productive_focus` or `overload` |
+| `exit_persistence_s` | 10 | To confirm any other state |
+| `cooldown_s` | 300 | Per action category |
+| `break_expiry_s` / `focus_lifetime_s` | 120 / 180 | Action lifetimes |
+| `stale_limit_intervals` | 2 | A missing/invalid input reuses the last valid label for up to 2 intervals, then becomes `unknown` |
+| EMA `alpha` (backend setting) | 0.3 | Score smoothing per track; reset at every new recording and after a rejected window |
 
-### Artifact manifest (`artifacts/<task>/<model_version>/manifest.json`)
+### Joint-state rule (frozen)
 
-```json
-{
-  "model_id": "workload-logreg-bandpower",
-  "_comment": "example values only",
-  "model_version": "workload-2026.11.0",
-  "task": "workload",
-  "dataset_id": "hinss2021",
-  "classes": ["low", "medium", "high"],
-  "expected_channels": ["Fp1", "Fz", "F3", "..."],
-  "sampling_rate_hz": 250,
-  "window_s": 2.0,
-  "stride_s": 2.0,
-  "preprocessing_version": "hinss-prep-0.1",
-  "feature_set": "log_bandpower_theta_alpha_beta",
-  "confidence_type": "calibrated_probability",
-  "confidence_gate": 0.70,
-  "trained_at": "2026-11-20T00:00:00Z",
-  "eval_report": "reports/workload-2026.11.0.json"
-}
-```
+| Workload | Valence | `joint_state` | Default action |
+| --- | --- | --- | --- |
+| high | positive | `productive_focus` | `focus_mode` after 30 s |
+| high | negative | `overload` | `break_suggestion` after 30 s |
+| low / medium / not_high | positive | `ordinary_work` | none |
+| low / medium / not_high | negative | `negative_unclear` | none (never a break on valence alone) |
+| any `unknown` (after the stale bridge) | any | `unknown` | none; suppress new actions |
+
+## Model contract (ML → backend)
+
+### Saved models (what the backend loads)
+
+| Item | Location | Content |
+| --- | --- | --- |
+| Run results | `results/<run_name>.json` | Config, fingerprint, per-fold metrics, summary, `complete` flag |
+| Fold model | `model_weights/<run_name>/fold_SXX/<Model>_final.{joblib,pt}` | Fitted pipeline/network + `run` config, `ch_names`, `sfreq`, `class_names`, `input_kind`, `fold`, fingerprint |
+| Settings fingerprint | `model_weights/<run_name>/fingerprint.json` | Guards against mixing outputs from different settings |
+
+`<run_name>` = `<dataset>[-<task>]_<model>[+rc|+ea][+cal]_<scheme>_<scaling>[_tag]`, e.g. `hinss_bp_lr_loso_train-only`, `gameemo-valence_eegnet+cal_loso_train-only`.
+
+**Selection rule (backend):** per runtime task, among complete LOSO, `train-only`, non-aligned, non-dummy runs with saved fold models: first the preferred model task (workload: `hinss/workload_high`, then `hinss/workload`; emotion: `gameemo/valence`), then the highest mean balanced accuracy. Overridable with `NEUROASSIST_WORKLOAD_TASK`, `NEUROASSIST_WORKLOAD_RUN`, `NEUROASSIST_EMOTION_RUN`. Currently: `hinss-workload_high_bp_lr_loso_train-only` (0.670) and `gameemo-valence_eegnet+cal_loso_train-only_mps` (0.695).
+
+**Held-out rule (frozen):** a replay track of subject X is scored **only** by `fold_SXX` of the chosen run (the model trained without X). If that fold model is missing, the track falls back to the stub and its `model_version` says `stub-0`.
+
+**Not loadable at runtime:** runs with `--align` or `subject-calibrated` scaling (they need a calibration recording; `StatePredictor` refuses them).
+
+### Inference interface
+
+`src.inference.StatePredictor(path).update(window, ch_names)` → `{proba, smoothed, state, class_name, contract_label, confidence, p_high, latency_ms}`.
+It reorders channels by name, rejects any window whose shape is not (channels, 2 s × sfreq), computes band power or covariance when the model needs it, and applies EMA smoothing. The backend uses `smoothed` as the prediction `scores`.
 
 ### Model output rules
 
-- `scores` has one key per entry in `classes`; for `calibrated_probability` the values sum to 1 ± 0.001.
-- `label` is the arg-max class when `quality=valid` and `confidence >= confidence_gate`; otherwise the model still returns its arg-max in `scores`, and the backend sets `label` to `unknown`.
-- Until real models exist the stub sets `model_version` to `stub-0`, reads the true segment label, and adds seeded noise, so replay exercises every branch without claiming accuracy.
+- `scores` has one key per contract class of the model that produced it (`low/medium/high`, `not_high/high`, or `negative/positive`); values sum to 1 ± 0.001.
+- `label` = arg-max class when `quality = valid` and `confidence ≥ gate`; otherwise `unknown` with a `quality_reason`.
+- Stub predictors (`predictor: "stub"`) read the true segment label and add seeded noise. They exist to exercise the policy and must never be reported as model accuracy.
 
-## API contract guidance
+### Planned artifact manifest (**Deferred**)
 
-REST returns authoritative snapshots and accepts commands; one SSE stream per session pushes the same records as they are persisted. All bodies are the records in the field dictionary, so backend Pydantic models and frontend TypeScript types are generated from one OpenAPI schema (`/openapi.json`).
+A frozen export (`artifacts/<task>/<model_version>/manifest.json` with classes, expected channels, sampling rate, window, preprocessing version, confidence type and gate, eval report) replaces "best run in `results/`" before any deployment outside this repo. Until then the fold files above are the artifact.
 
-### Endpoints (v1, prefix `/api/v1`)
+## Scenario manifest (`backend/scenarios/<scenario_id>.json`)
+
+```json
+{
+  "scenario_id": "replay-focus-then-overload",
+  "name": "Focus, then overload (trained models)",
+  "description": "…",
+  "duration_s": 220,
+  "interval_s": 2.0,
+  "predictor": "model",
+  "tracks": [
+    {"task": "workload", "subject": 6, "session": 1, "segment": "easy", "scenario_start_s": 0, "source_offset_s": 60},
+    {"task": "workload", "subject": 6, "session": 1, "segment": "diff", "scenario_start_s": 50, "source_offset_s": 0},
+    {"task": "emotion", "subject": 3, "segment": "G4", "scenario_start_s": 0, "source_offset_s": 10},
+    {"task": "emotion", "subject": 17, "segment": "G3", "scenario_start_s": 100, "source_offset_s": 10}
+  ],
+  "expected_actions": [
+    {"action_type": "focus_mode", "earliest_s": 70, "latest_s": 110},
+    {"action_type": "break_suggestion", "earliest_s": 150, "latest_s": 190}
+  ]
+}
+```
+
+- `segment`: Hinss `easy` | `medium` | `diff` (+ `session` 1 or 2); GAMEEMO `G1`–`G4`. A track plays from `scenario_start_s` until the next track of the same task starts.
+- `predictor`: `model` (trained fold models, held-out rule) or `stub`.
+- `confidence_gate` (optional, additive): overrides the policy gate for this scenario.
+- `expected_actions`: declared before scoring; the summary reports which were matched (policy metrics).
+- Shipped scenarios: `replay-focus-then-overload`, `replay-negative-light-work` (trained models), `stub-focus-then-overload` (stub); all use the default 0.70 gate.
+
+## API contract (prefix `/api/v1`, implemented in `backend/main.py`)
 
 | Method | Path | Body or query | Returns |
 | --- | --- | --- | --- |
-| GET | `/scenarios` |  | `Scenario[]` (ID, name, description, `data_mode`, `duration_s`, source summary) |
-| POST | `/sessions` | `{scenario_id, data_mode, preferences}` + `Idempotency-Key` header | `201 Session`; a repeated key returns the same session |
-| GET | `/sessions/{id}` |  | `SessionSnapshot` (session, latest prediction per task, latest joint state, active actions, preferences, `last_seq`) |
-| POST | `/sessions/{id}/commands` | `{command: "pause" \| "resume" \| "end", command_id}` | `202 {command_id, status: "pending"}`; the result arrives as a `session.updated` event |
-| PATCH | `/sessions/{id}/preferences` | Partial `Preferences` | `200 Preferences` (confirmed values) |
-| POST | `/actions/{id}/responses` | `{response, response_id}` | `201 UserResponse` |
-| GET | `/sessions/{id}/events` | `?after_seq=&limit=` (max 500) | `{items: Event[], next_after_seq}` for catch-up after reconnect |
-| GET | `/sessions/{id}/summary` |  | `SessionSummary` |
-| GET | `/sessions/{id}/stream` | `Last-Event-ID` header = last `seq` | `text/event-stream` |
-| GET | `/health` |  | `{api, workers, db, redis}` each `ok` \| `degraded` |
+| GET | `/health` | | `{api, workers, db, redis, active_sessions, models}`; `db` and `redis` are `"not_used"` in the MVP; `models` names the run chosen per task |
+| GET | `/scenarios` | | `Scenario[]`: `scenario_id, name, description, data_mode, duration_s, interval_s, sources[{task, dataset_id, description}], available_actions, simulation` |
+| POST | `/sessions` | `{scenario_id, data_mode: "eeg_replay", preferences, replay_speed?}` + optional `Idempotency-Key` | `201 Session`; a repeated key returns the same session |
+| GET | `/sessions/{id}` | | `SessionSnapshot`: `session, latest_predictions{task}, latest_joint_state, latest_decision, active_actions[], manual_overrides[], last_seq` |
+| POST | `/sessions/{id}/commands` | `{command: "pause" \| "resume" \| "end", command_id?}` | `202 {command_id, status: "pending"}`; result arrives as `session.updated` |
+| PATCH | `/sessions/{id}/preferences` | Partial `Preferences` | `200 Preferences` |
+| POST | `/actions/{id}/responses` | `{response, response_id?}` | `201 UserResponse` |
+| GET | `/sessions/{id}/events` | `?after_seq=&limit=` (max 500) | `{items: Event[], next_after_seq}` |
+| GET | `/sessions/{id}/summary` | | `SessionSummary` (below) |
+| GET | `/sessions/{id}/stream` | `Last-Event-ID` = last `seq` | `text/event-stream`; `id:` = `seq`, `event:` = type; keep-alive comment every 10 s |
+
+`SessionSummary`: `session_id, scenario_id, scenario_name, data_mode, status, processed_duration_s, duration_s, state_durations_s{joint_state}, startup_interval_s, unknown_duration_s, actions_by_type{type: {total, succeeded, failed, uncertain, cancelled, expired}}, suggestion_responses{response: n}, suppressed_decisions{reason: n}, timeline[{t, workload, valence, workload_conf, valence_conf, state}], actions[], model_versions, policy_version`, plus additive `processing_latency_ms{p50, p95, max, intervals}`, `expected_actions[{action_type, earliest_s, latest_s, matched, at_s}]`, `sources[]`.
 
 ### Event envelope (SSE and `/events`)
 
 ```json
-{
-  "seq": 412,
-  "type": "prediction.created",
-  "session_id": "ses_01JC...",
-  "scenario_time_s": 52.0,
-  "emitted_at": "2026-11-09T15:04:05.120Z",
-  "data": { }
-}
+{"seq": 412, "type": "prediction.created", "session_id": "ses_01JC…", "scenario_time_s": 52.0,
+ "emitted_at": "2026-12-07T15:04:05.120Z", "data": { }}
 ```
 
-`type` is one of `session.updated`, `prediction.created`, `joint_state.updated`, `decision.created`, `action.updated`, `user_response.created`, `preferences.updated`. SSE `id:` equals `seq`; the frontend deduplicates by `seq` and, after a gap, calls `/events?after_seq=` before resuming the stream.
+`type` ∈ `session.updated`, `prediction.created`, `joint_state.updated`, `decision.created`, `action.updated`, `user_response.created`, `preferences.updated`. The frontend deduplicates by `seq` and, after a gap, calls `/events?after_seq=` before resuming.
 
 ### Errors
 
-Every non-2xx body is `{"error": {"code", "message", "details"}}`. Codes: `session_not_found` (404), `scenario_not_found` (404), `invalid_command_for_status` (409, e.g. resume while running), `action_not_respondable` (409, expired or already answered), `validation_error` (422), `dependency_unavailable` (503).
+Every non-2xx body is `{"error": {"code", "message", "details"}}`. Codes: `session_not_found` (404), `scenario_not_found` (404), `invalid_command_for_status` (409), `action_not_respondable` (409), `validation_error` (422, including a `mock` session request), `dependency_unavailable` (503, e.g. a missing cache file).
 
-## Example payloads and mock data
+## Example payloads
 
-These payloads are the seed fixtures: frontend loads them in the mock provider, backend uses them as contract tests. IDs are shortened; source fields point at real files.
-
-### Scenario manifest (`scenarios/focus-then-overload.json`)
-
-```json
-{
-  "scenario_id": "focus-then-overload",
-  "name": "Focus, then overload",
-  "data_mode": "eeg_replay",
-  "duration_s": 180,
-  "interval_s": 2.0,
-  "replay_speed": 1.0,
-  "seed": 42,
-  "tracks": [
-    {"task": "workload", "scenario_start_s": 0, "recording_id": "hinss2021:sub-3:ses-1", "segment": "medium", "source_offset_s": 0},
-    {"task": "workload", "scenario_start_s": 20, "recording_id": "hinss2021:sub-3:ses-1", "segment": "diff", "source_offset_s": 0},
-    {"task": "emotion", "scenario_start_s": 0, "recording_id": "gameemo:S07:G4", "source_offset_s": 10},
-    {"task": "emotion", "scenario_start_s": 60, "recording_id": "gameemo:S07:G3", "source_offset_s": 10}
-  ],
-  "expected_actions": [
-    {"action_type": "focus_mode", "earliest_s": 50, "latest_s": 56},
-    {"action_type": "break_suggestion", "earliest_s": 90, "latest_s": 96}
-  ],
-  "simulation": true
-}
-```
-
-The recording choices are placeholders until the SAM ratings for S07 are transcribed; the valence of a track must come from its rating, not from the game.
-
-### `prediction.created` (valid workload)
+### `prediction.created` (valid workload, trained model)
 
 ```json
 {
   "event_id": "prd_01JC8W", "session_id": "ses_01JC8A", "seq": 61, "task": "workload",
   "interval_index": 26, "scenario_start_s": 52.0, "scenario_end_s": 54.0,
-  "source": {"dataset_id": "hinss2021", "source_participant_id": "hinss2021:sub-3",
-             "recording_id": "hinss2021:sub-3:ses-1", "window_id": "hinss2021:sub-3:ses-1:w00344",
-             "source_start_s": 688.004, "source_end_s": 690.0},
-  "label": "high", "scores": {"low": 0.08, "medium": 0.14, "high": 0.78},
-  "confidence": 0.78, "confidence_type": "calibrated_probability",
+  "source": {"dataset_id": "hinss2021", "source_participant_id": "hinss2021:sub-6",
+             "recording_id": "hinss2021:sub-6:ses-1", "window_id": "hinss2021:sub-6:ses-1:diff:w00011",
+             "source_start_s": 22.0, "source_end_s": 24.0},
+  "label": "high", "scores": {"not_high": 0.17, "high": 0.83},
+  "confidence": 0.83, "confidence_type": "score",
   "quality": "valid", "quality_reason": null,
-  "model_version": "stub-0", "preprocessing_version": "hinss-prep-0.1",
-  "produced_at": "2026-11-09T15:04:05.120Z"
+  "model_version": "hinss-workload_high_bp_lr_loso_train-only@fold_S06",
+  "preprocessing_version": "hinss-prep-<fingerprint>",
+  "produced_at": "2026-12-07T15:04:05.120Z"
 }
 ```
 
-### `prediction.created` (invalid emotion window)
+### `prediction.created` (rejected GAMEEMO window)
 
 ```json
 {
   "event_id": "prd_01JC9B", "seq": 104, "task": "emotion", "interval_index": 52,
   "label": "unknown", "scores": null, "confidence": null, "confidence_type": null,
-  "quality": "invalid", "quality_reason": "amplitude above 150 µV on 3 of 14 channels"
-}
-```
-
-### `joint_state.updated` (waiting on persistence)
-
-```json
-{
-  "state_event_id": "jst_01JC8X", "seq": 63, "interval_index": 26, "scenario_time_s": 54.0,
-  "workload_event_id": "prd_01JC8W", "emotion_event_id": "prd_01JC8V",
-  "candidate_state": "productive_focus", "confirmed_state": "ordinary_work",
-  "candidate_since_s": 30.0, "qualifying_duration_s": 24.0, "required_duration_s": 30.0,
-  "unknown_reason": null, "policy_version": "policy-0.1", "simulation": true
+  "quality": "invalid", "quality_reason": "Window rejected in preprocessing: peak-to-peak amplitude above 150 µV."
 }
 ```
 
@@ -304,39 +303,31 @@ The recording choices are placeholders until the SAM ratings for S07 are transcr
   "status": "succeeded", "reason_text": "The replay has shown sustained high workload with negative valence.",
   "desired_state": {"break_suggestion_visible": true},
   "idempotency_key": "ses_01JC8A:jst_01JCA0:break_suggestion",
-  "created_at": "2026-11-09T15:04:41.300Z", "expires_at": "2026-11-09T15:06:41.300Z",
-  "cooldown_until": "2026-11-09T15:09:41.300Z",
-  "allowed_responses": ["pause_for_break", "dismiss"]
+  "created_at": "2026-12-07T15:04:41.300Z", "expires_at": "2026-12-07T15:06:41.300Z",
+  "cooldown_until": "2026-12-07T15:09:41.300Z",
+  "allowed_responses": ["pause_for_break", "dismiss"], "scenario_time_s": 164.0,
+  "error_category": null, "suggestion": "Go for a 5-minute walk."
 }
 ```
 
-### Mock fixture set
-
-| Fixture | Covers | Source in `dashboard-user-flow.md` |
-| --- | --- | --- |
-| `mock-walkthrough-3min` | Ordinary work, focus mode at \~50 s, break at \~90 s, unknown 100–120 s, recovery | Demonstration walkthrough |
-| `mock-low-confidence` | Every prediction below the gate; joint state `unknown`, decisions `suppressed` | Low confidence |
-| `mock-connection-loss` | Stream drops at 40 s, catch-up through `/events` | Connection lost, Reconnecting |
-| `mock-action-failure` | Focus mode `failed`, then a break `uncertain` | Action failed, outcome uncertain |
+Joint-state, decision and session payloads follow the field dictionary above; `tests/test_backend.py` exercises every event type.
 
 ## Validation, versioning and change process
 
-The contract is version `0.1` and lives in the repo as `contracts/schema/*.json` (JSON Schema generated from the Pydantic models); this doc is the human-readable source until that file exists.
+- **Where the contract lives in code:** `backend/engine.py` (record construction), `frontend/src/lib/contract/types.ts` (TypeScript mirror), `config.yaml` (window, label maps, contract labels). A change here must land in all three in the same PR.
+- **Additive changes** (new optional field, new enum value the UI can render) bump the minor version (v0.3 → v0.4).
+- **Breaking changes** (rename, type change, removed field, new required field, a different window cadence or label map) bump the major version and need sign-off from the ML, backend and frontend owners.
+- **Tests:** `tests/test_pipeline.py` (dataset guard, 2 s window contract, inference shapes), `tests/test_backend.py` (policy branches, HTTP API), `tests/test_checkpoint_resume.py`.
+- **Runtime guards:** `StatePredictor` rejects wrong window shapes and missing channels; the backend rejects a model whose classes do not map onto the contract labels; replay of subject X uses only fold X.
+- **Version stamps:** every prediction carries `model_version` and `preprocessing_version`; every joint state carries `policy_version`; the session records all of them.
 
-- **Additive changes** (new optional field, new enum value the UI can render as unknown) bump the minor version and need no frontend release first.
-- **Breaking changes** (rename, type change, removed field, new required field) bump the major version, add a new `/api/v2` route, and need sign-off from one backend and one frontend owner.
-- **Contract tests**: the backend validates every fixture in section 7 against its Pydantic models in CI; the frontend type-checks the same fixtures against generated TypeScript types.
-- **Runtime guards**: the API rejects a model artifact whose `classes`, `expected_channels`, `sampling_rate_hz` or `window_s` do not match the scenario's recordings, and fails session creation with `dependency_unavailable`.
-- **Version stamps**: every prediction carries `model_version` and `preprocessing_version`; every joint state carries `policy_version`; the session stores all three so a summary can be traced to exact artifacts.
+## Open questions and decisions still needed
 
-## Open questions and assumptions
-
-- [ ] Who transcribes the 112 GAMEEMO SAM forms into `gameemo_sam_ratings.csv`, and do we double-enter a sample to check errors?
-- [ ] Valence cut-off: keep 1–4 negative, 5 excluded, 6–9 positive, or use a per-participant median split?
-- [ ] Are Hinss epochs contiguous inside a condition block? If yes, a 1 s stride is allowed; if not, workload windows stay at one per epoch (2 s).
-- [ ] Confirm GAMEEMO sampling rate (assumed 128 Hz) and whether training uses the raw or preprocessed CSVs.
-- [ ] Do we use Hinss `rs` (rest) epochs anywhere, such as a per-subject baseline for normalisation?
+- [ ] **SAM labels.** Valence is game-based in v0.2. Transcribing the 112 SAM forms (`gameemo_sam_ratings.csv`) would allow participant-rated labels; decide whether that is in scope before the final report.
+- [x] **High-workload runtime model.** Resolved in v0.3: new label `not_high`; the binary model is the runtime default.
+- [x] **Score gate.** Resolved in v0.3: default 0.70 for every scenario, justified by offline coverage (see "What changed in v0.3").
+- [ ] **Causal preprocessing.** GAMEEMO caches use zero-phase (non-causal) filters; replay is therefore not a real-time pipeline. Accept and disclose, or add a causal filter path for replay.
+- [ ] **Persistence and Redis/PostgreSQL.** Sessions are in memory and lost on restart. Decide whether the final demo needs the deferred storage layer.
 - [ ] Should ground-truth labels appear in the dashboard's session-details panel for replay, or stay offline only?
-- [ ] Action expiry for a break suggestion: the example uses 2 minutes; confirm with the policy owner.
 
-Assumptions carried in this draft: one local user, no authentication in v0.1, all joint states flagged `simulation=true`, and demographics never leave the backend.
+Assumptions: one local user, no authentication, all joint states `simulation=true`, demographics never leave the backend.

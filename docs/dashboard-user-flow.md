@@ -4,7 +4,7 @@
 
 Define the screens, user stories, interactions, and demonstration flow that form the baseline for implementing the neuroadaptive assistant frontend.
 
-This document complements the [system design](design.md). It describes what a person should see and do when trying the assistant through the Next.js dashboard. The initial experience uses prerecorded EEG replay; the viewer is observing dataset predictions, not having their own brain activity measured.
+This document complements the [system design](design.md). Record shapes and API payloads are fixed in the [Data Model Contract v0.3](Data%20Model%20Contract.md). It describes what a person should see and do when trying the assistant through the Next.js dashboard. The initial experience uses prerecorded EEG replay; the viewer is observing dataset predictions, not having their own brain activity measured.
 
 ## Experience and Scope
 
@@ -20,8 +20,8 @@ Provide two clearly labeled data modes:
 
 | Mode | Source | Intended use |
 | --- | --- | --- |
-| EEG replay | Predictions generated from prerecorded datasets | Demonstrate the integrated processing pipeline. Joint states remain simulated combinations of separate recordings. |
-| Mock demo | Prepared prediction and action events | Build and demonstrate frontend behavior before the backend and models are ready. No classifier performance claims. |
+| EEG replay | Predictions from the trained models on prerecorded Hinss and GAMEEMO windows, served by the FastAPI backend (`/api/v1`) | Demonstrate the integrated processing pipeline. Joint states remain simulated combinations of separate recordings. Each recording is scored by the model that never saw that participant. |
+| Mock demo | Prepared prediction and action events generated in the browser (`frontend/src/lib/mock/`) | Develop and demonstrate frontend behavior without the backend. No classifier performance claims. |
 
 Show the selected mode throughout the session. Mock demo runs locally with simulated actions and must never call an external integration. In both modes, retain a visible “Simulated joint state” label. Use “Recorded workload” or “Workload estimate,” rather than “Your workload.”
 
@@ -41,6 +41,8 @@ Show the selected mode throughout the session. Mock demo runs locally with simul
 | US-10 | P0 | As a viewer, I want to review what happened after a session. | The summary shows duration, state distribution, actions, responses, and unknown intervals. |
 | US-11 | P1 | As a returning viewer, I want to compare previous sessions. | A history page opens saved summaries and provides export. |
 | US-12 | P1 | As a viewer, I want to try Slack status adaptation after connecting my account. | The integration shows connection and enabled status separately and reports actual action outcomes. |
+
+**Status (Dec 7, 2026):** US-01 to US-10 are implemented in Mock demo and EEG replay. US-11 and US-12 are not started.
 
 ## Screens and Navigation
 
@@ -81,7 +83,7 @@ On smaller screens, stack prediction cards, the current action, the timeline, an
 | --- | --- |
 | Session header | Scenario, data mode, replay status, connection status, elapsed and total scenario time. |
 | Replay controls | Start, pause, resume, and end; disable repeated submissions while a command is pending. |
-| Workload card | Low, medium, high, or unknown; model confidence when meaningful; last update. |
+| Workload card | Low, medium, high, not high (binary model), or unknown; model confidence when meaningful; last update. |
 | Emotion card | Positive valence, negative valence, or unknown; do not substitute a neutral label for missing evidence. |
 | Joint-state card | Possible productive focus, possible overload, ordinary working state, negative affect with unclear cause, or unknown. Always marked as simulated. |
 | State timeline | Shared replay-time axis, workload and valence tracks, unknown gaps, and selectable action markers. |
@@ -137,7 +139,7 @@ Do not show focus mode as active while its request is only pending. This feature
 ### Flow 3 Respond to a Break Suggestion
 
 1. The replay shows sustained high workload with negative valence and satisfies the action policy.
-2. The action panel displays “Consider a short break” with a reason such as “The replay has shown sustained high workload with negative valence.”
+2. The action panel displays “Consider a short break” with a reason such as “The replay has shown sustained high workload with negative valence” and a concrete activity from `Action.suggestion` (for example “Go for a 5-minute walk.”). If the viewer allowed browser notifications when starting the replay, the suggestion also appears as a system notification; the in-app panel always appears.
 3. Provide **Pause for break** and **Dismiss**. Use a non-blocking panel rather than a modal that interrupts the whole dashboard.
 4. **Pause for break** records acceptance and requests a replay pause. After acknowledgement, freeze the replay clock and show **Resume replay**. New adaptive actions are blocked while replay is paused.
 5. **Dismiss** removes the active suggestion and records the response. Replay continues, and the policy cooldown prevents an immediate repeat.
@@ -183,6 +185,16 @@ Use a prepared three-minute **Mock demo** scenario for frontend development. The
 
 For the initial walkthrough, dismiss the break suggestion and let the session finish. On a second run, select **Pause for break**, verify the playback position stays fixed, then resume. On another run, turn automatic actions off and observe that predictions continue while decisions are marked as suppressed.
 
+EEG replay scenarios shipped with the backend (`backend/scenarios/`):
+
+| Scenario | Predictor | Expected experience |
+| --- | --- | --- |
+| Focus, then overload (trained models) | Trained fold models, gate 0.70 | Light MATB workload with positive valence (ordinary work), then difficult MATB → focus mode around 80 s; valence switches to a negative game → break suggestion around 160 s. |
+| Negative valence, light work (trained models) | Trained fold models, gate 0.70 | Negative valence with light workload: the state is “negative affect with unclear cause” and no break is suggested. |
+| Focus, then overload (stub) | True label + noise, gate 0.70 | Policy check with the contract timing: focus around 50 s, break around 90 s. Not a model result. |
+
+Trained-model timings vary with the predictions; the summary marks each declared expected action as matched or not.
+
 Also provide selectable mock scenarios for **low confidence**, **connection loss and recovery**, and **action failure**. Their purpose is to make frontend states reviewable. Real EEG replay may produce different predictions and timings; the interface must display actual events rather than force this demonstration sequence.
 
 ## Empty States and Recovery
@@ -207,7 +219,7 @@ When replay is deliberately paused, show “Paused at …” rather than treatin
 
 The backend is authoritative for predictions, candidate and confirmed states, persistence, eligibility, cooldowns, action outcomes, and session lifecycle. The frontend renders those decisions and sends user commands. It must not independently infer overload, enforce policy from confidence values, or fire an action because a chart crossed a threshold.
 
-The following is a proposed UI-facing contract to agree with backend implementation:
+The UI-facing groups below are implemented; their exact fields are defined in the [Data Model Contract v0.3](Data%20Model%20Contract.md):
 
 | Data group | Fields the frontend needs |
 | --- | --- |
@@ -223,7 +235,7 @@ Use a shared data-provider interface for **mock demo** and **backend replay** so
 
 Deduplicate incoming events by ID and order them by sequence or scenario time. On reconnect, load authoritative state and recover missed history. Repeated snapshots must not show a break suggestion twice or restart a completed action. Batch chart updates if necessary while preserving incoming events in application state. Opening a historical timeline marker must not replace the live current-state cards without an explicit history-view indicator.
 
-Navigating away or closing the tab does not imply End session. Returning reloads the existing session. In the P0 backend, the replay may continue while the dashboard is closed; state that behavior near session controls. Mock demo is local and may reset on a full reload, with that limitation clearly labeled.
+Navigating away or closing the tab does not imply End session. Returning reloads the existing session. In the MVP backend, the replay continues while the dashboard is closed, and sessions live in the backend's memory: restarting the backend loses them (the dashboard then shows “Session not found”). State that behavior near session controls. Mock demo is local and may reset on a full reload, with that limitation clearly labeled.
 
 ## Interaction and Accessibility Baseline
 
@@ -239,4 +251,4 @@ Navigating away or closing the tab does not imply End session. Returning reloads
 
 The first frontend increment should support the complete mock-demo journey: select a scenario, observe separate predictions and a simulated joint state, see focus protection and a break suggestion, exercise independent replay and automatic-action controls, and review the summary. Empty, uncertain, disconnected, and failed-action states should be available through fixtures.
 
-The next increment connects the same components to FastAPI using the agreed snapshot, event, and command contracts. P1 features follow after this core journey works with backend replay. The detailed model and policy evaluation remains in the [system design](design.md); this document defines the visible product behavior for implementation and review.
+**Status:** both increments are implemented. The mock-demo journey runs entirely in the browser, and the same components run against the FastAPI replay service through the HTTP/SSE provider using the contract's snapshot, event, and command shapes. P1 features follow after this core journey works with backend replay. The detailed model and policy evaluation remains in the [system design](design.md); this document defines the visible product behavior for implementation and review.
