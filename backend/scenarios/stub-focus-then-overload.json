@@ -1,0 +1,19 @@
+{
+  "_comment": "Same timeline as the contract example, scored by the stub predictor (true label + seeded noise). Checks the policy, not the models.",
+  "scenario_id": "stub-focus-then-overload",
+  "name": "Focus, then overload (policy check, stub predictor)",
+  "description": "Real recordings on the scenario timeline, but predictions come from the stub (the recording's true label plus noise), so the policy runs exactly as designed: focus mode around 50 s, break suggestion around 90 s.",
+  "duration_s": 180,
+  "interval_s": 2.0,
+  "predictor": "stub",
+  "tracks": [
+    {"task": "workload", "subject": 3, "session": 1, "segment": "medium", "scenario_start_s": 0, "source_offset_s": 0},
+    {"task": "workload", "subject": 3, "session": 1, "segment": "diff", "scenario_start_s": 20, "source_offset_s": 0},
+    {"task": "emotion", "subject": 4, "segment": "G4", "scenario_start_s": 0, "source_offset_s": 50},
+    {"task": "emotion", "subject": 4, "segment": "G3", "scenario_start_s": 60, "source_offset_s": 10}
+  ],
+  "expected_actions": [
+    {"action_type": "focus_mode", "earliest_s": 48, "latest_s": 56},
+    {"action_type": "break_suggestion", "earliest_s": 88, "latest_s": 96}
+  ]
+}

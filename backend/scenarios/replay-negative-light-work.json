@@ -1,0 +1,14 @@
+{
+  "_comment": "Trained fold models on held-out subjects; policy default gate 0.70 (no override), chosen from offline coverage (docs/MODEL_REPORT.md). Workload: binary high-workload bp_lr, Hinss sub-6 ses-1, whose held-out fold reads easy as not-high (93% of windows) and difficult as high (87%). Emotion segments read well by the held-out valence model (GAMEEMO S03, S17). The pairing of the two datasets is simulated. Expected: no break on negative valence alone.",
+  "scenario_id": "replay-negative-light-work",
+  "name": "Negative mood, light workload (trained models)",
+  "description": "Real EEG replay scored by the trained LOSO models: easy MATB workload with a negative-valence game. Expected outcome: the estimate is shown, but no break is suggested based on valence alone.",
+  "duration_s": 120,
+  "interval_s": 2.0,
+  "predictor": "model",
+  "tracks": [
+    { "task": "workload", "subject": 6, "session": 1, "segment": "easy", "scenario_start_s": 0, "source_offset_s": 0 },
+    { "task": "emotion", "subject": 17, "segment": "G3", "scenario_start_s": 0, "source_offset_s": 10 }
+  ],
+  "expected_actions": []
+}

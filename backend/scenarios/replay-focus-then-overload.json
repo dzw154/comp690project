@@ -1,0 +1,19 @@
+{
+  "_comment": "Trained fold models on held-out subjects; policy default gate 0.70 (no override), chosen from offline coverage (docs/MODEL_REPORT.md). Workload: binary high-workload bp_lr, Hinss sub-6 ses-1 (easy block from 60 s in, skipping the start-of-block transient), whose held-out fold reads easy as not-high (93% of windows) and difficult as high (87%). Emotion segments read well by the held-out valence model (GAMEEMO S03, S17). The pairing of the two datasets is simulated.",
+  "scenario_id": "replay-focus-then-overload",
+  "name": "Focus, then overload (trained models)",
+  "description": "Real EEG replay scored by the trained LOSO models. Light MATB workload with positive valence (ordinary work), then the difficult MATB condition (in-app focus mode around 80 s), then the valence recording switches to a negative game (break suggestion around 160 s).",
+  "duration_s": 220,
+  "interval_s": 2.0,
+  "predictor": "model",
+  "tracks": [
+    {"task": "workload", "subject": 6, "session": 1, "segment": "easy", "scenario_start_s": 0, "source_offset_s": 60},
+    {"task": "workload", "subject": 6, "session": 1, "segment": "diff", "scenario_start_s": 50, "source_offset_s": 0},
+    {"task": "emotion", "subject": 3, "segment": "G4", "scenario_start_s": 0, "source_offset_s": 10},
+    {"task": "emotion", "subject": 17, "segment": "G3", "scenario_start_s": 130, "source_offset_s": 10}
+  ],
+  "expected_actions": [
+    {"action_type": "focus_mode", "earliest_s": 70, "latest_s": 110},
+    {"action_type": "break_suggestion", "earliest_s": 150, "latest_s": 190}
+  ]
+}
