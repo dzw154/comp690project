@@ -7,7 +7,8 @@
 // ---------- Enumerations ----------
 export type DatasetId = "hinss2021" | "gameemo";
 export type Task = "workload" | "emotion";
-export type WorkloadLabel = "low" | "medium" | "high" | "unknown";
+/** `not_high` (contract v0.3, additive): produced by the binary high-workload model, which only separates "high" from everything else. */
+export type WorkloadLabel = "low" | "medium" | "high" | "not_high" | "unknown";
 export type ValenceLabel = "positive" | "negative" | "unknown";
 export type JointStateLabel =
   | "productive_focus"
@@ -113,6 +114,8 @@ export interface Action {
   /** UI convenience: scenario time the action was created (for timeline markers). */
   scenario_time_s: number;
   error_category: string | null;
+  /** Break suggestions only: what to do during the break, e.g. "Go for a 5-minute walk." (additive, v0.1.1) */
+  suggestion?: string | null;
 }
 
 export interface UserResponse {

@@ -15,6 +15,7 @@ import { PreferencesDrawer } from "@/components/session/PreferencesDrawer";
 import { SessionDetails } from "@/components/session/SessionDetails";
 import { ToastStack, useToasts } from "@/components/session/Toasts";
 import { Button, Card } from "@/components/ui";
+import { notifySystem } from "@/lib/notify";
 
 export default function SessionPage() {
   const { id } = useParams<{ id: string }>();
@@ -40,6 +41,7 @@ export default function SessionPage() {
         push(e.title, true);
         setAnnouncement(e.title);
       } else if (e.kind === "action") {
+        if (e.title.startsWith("Break") && e.outcome === "Suggestion shown") continue; // dedicated "Need a break?" toast below
         const essential = e.tone === "bad" || e.tone === "warn" || e.title.startsWith("Break");
         if (e.outcome === "Requested") continue;
         const text = e.outcome ? `${e.title}: ${e.outcome}` : e.title;
@@ -48,6 +50,22 @@ export default function SessionPage() {
       }
     }
   }, [state.feed, state.load, push]);
+
+  // "Need a break?" notification: once per break suggestion, as an essential toast (shown even
+  // in focus mode) plus a system notification when the browser allows it.
+  const notifiedBreaks = useRef(new Set<string>());
+  useEffect(() => {
+    if (state.load !== "ready") return;
+    for (const { action: a } of Object.values(state.actions)) {
+      if (a.action_type !== "break_suggestion" || a.status !== "succeeded" || !a.desired_state.break_suggestion_visible) continue;
+      if (notifiedBreaks.current.has(a.action_id)) continue;
+      notifiedBreaks.current.add(a.action_id);
+      const body = a.suggestion ?? "Consider a short break.";
+      push(`☕ Need a break? ${body}`, true);
+      setAnnouncement(`Need a break? ${body}`);
+      notifySystem("Need a break?", body);
+    }
+  }, [state.actions, state.load, push]);
 
   // Open the summary once the server confirms the session ended.
   const status = state.session?.status;

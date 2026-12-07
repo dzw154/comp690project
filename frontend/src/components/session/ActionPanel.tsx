@@ -151,9 +151,14 @@ function ActionBody({ action, now }: { action: Action; now: number }) {
         return (
           <div className="rounded-lg p-3" style={{ background: "var(--overload-bg)" }}>
             <div className="text-lg font-semibold" style={{ color: "var(--overload)" }}>
-              <span aria-hidden>☕ </span>Consider a short break
+              <span aria-hidden>☕ </span>Need a break?
             </div>
-            <p className="mt-1 text-sm">{action.reason_text}</p>
+            {action.suggestion && (
+              <p className="mt-1 text-base font-medium">
+                Try this: {action.suggestion}
+              </p>
+            )}
+            <p className="mt-1 text-sm text-muted">{action.reason_text}</p>
             {left && <p className="mt-1 text-xs text-muted">This suggestion closes in {left} if you do nothing.</p>}
           </div>
         );

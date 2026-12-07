@@ -24,6 +24,7 @@ export const WORKLOAD_TEXT: Record<WorkloadLabel, string> = {
   low: "Low",
   medium: "Medium",
   high: "High",
+  not_high: "Not high",
   unknown: "Unknown",
 };
 

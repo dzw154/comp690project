@@ -6,9 +6,10 @@ import type { Action, JointStateLabel, TimelinePoint } from "@/lib/contract/type
 import { ACTION_STATUS_TEXT, ACTION_TYPE_TEXT, JOINT_STATE_TEXT, VALENCE_TEXT, WORKLOAD_TEXT, formatClock } from "@/lib/contract/labels";
 import { Button, Card, STATE_STYLE, cx } from "@/components/ui";
 
-const W_NUM = { low: 1, medium: 2, high: 3 } as const;
+// The binary high-workload model (contract v0.3) reports `not_high`; it sits between low and medium.
+const W_NUM = { low: 1, medium: 2, not_high: 1.5, high: 3 } as const;
 const V_NUM = { negative: -1, positive: 1 } as const;
-const W_TICK: Record<number, string> = { 1: "Low", 2: "Med", 3: "High" };
+const W_TICK: Record<number, string> = { 1: "Low", 1.5: "Not high", 2: "Med", 3: "High" };
 const V_TICK: Record<number, string> = { [-1]: "Neg", 1: "Pos" };
 
 function ranges(points: TimelinePoint[], isUnknown: (p: TimelinePoint) => boolean, step: number) {
@@ -50,6 +51,7 @@ export function StateTimeline({ points, duration, actions, elapsed, interval = 2
       })),
     [points],
   );
+  const binaryWorkload = useMemo(() => points.some((p) => p.workload === "not_high"), [points]);
   const wUnknown = useMemo(() => ranges(points, (p) => !p.workload || p.workload === "unknown", interval), [points, interval]);
   const vUnknown = useMemo(() => ranges(points, (p) => !p.valence || p.valence === "unknown", interval), [points, interval]);
   const segs = useMemo(() => stateSegments(points, interval), [points, interval]);
@@ -81,7 +83,7 @@ export function StateTimeline({ points, duration, actions, elapsed, interval = 2
               <LineChart data={data} syncId="tl" margin={{ top: 6, right: 8, left: -18, bottom: 0 }}>
                 <CartesianGrid stroke="var(--border)" vertical={false} />
                 <XAxis {...axis} hide />
-                <YAxis domain={[0.5, 3.5]} ticks={[1, 2, 3]} tickFormatter={(v) => W_TICK[v]} tick={{ fontSize: 11, fill: "var(--muted)" }} stroke="var(--border)" />
+                <YAxis domain={[0.5, 3.5]} ticks={binaryWorkload ? [1.5, 3] : [1, 2, 3]} tickFormatter={(v) => W_TICK[v]} tick={{ fontSize: 11, fill: "var(--muted)" }} stroke="var(--border)" />
                 {wUnknown.map(([a, b]) => (
                   <ReferenceArea key={`wu${a}`} x1={a} x2={b} fill="var(--unknown)" fillOpacity={0.15} />
                 ))}

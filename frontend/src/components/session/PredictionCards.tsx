@@ -21,7 +21,7 @@ function Waiting({ text }: { text: string }) {
 }
 
 function WorkloadBars({ level }: { level: WorkloadLabel }) {
-  const n = { low: 1, medium: 2, high: 3, unknown: 0 }[level];
+  const n = { low: 1, medium: 2, not_high: 1, high: 3, unknown: 0 }[level];
   return (
     <span aria-hidden className="inline-flex h-6 w-7 items-end justify-center gap-0.5">
       {[1, 2, 3].map((i) => (

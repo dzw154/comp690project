@@ -12,8 +12,18 @@ npm ci
 npm run dev        # http://localhost:3000
 ```
 
-Use Node 24.x for development and validation. Use `npm ci` to install the exact
-locked dependency versions. The mock demo does not need Python, EEG datasets, or a backend.
+Use Node 24.x for development and validation (pinned in `.nvmrc` and `package.json` "engines";
+ESLint does not start on Node 20). Use `npm ci` to install the exact locked dependency versions.
+
+Installing Node 24 next to an existing Node:
+
+| OS | Install | Use it |
+|---|---|---|
+| macOS (Homebrew) | `brew install node@24` | `export PATH="/opt/homebrew/opt/node@24/bin:$PATH"` (add to `~/.zshrc` to keep it) |
+| macOS / Linux (nvm) | `nvm install 24` | `nvm use` in `frontend/` (reads `.nvmrc`) |
+| Windows | the v24.x installer from nodejs.org (the current LTS may be a newer major), or nvm-windows: `nvm install 24` | `nvm use 24`; in a new terminal `node --version` should print v24 |
+
+After switching Node versions, run `npm ci` again so `node_modules` is rebuilt for it. The mock demo does not need Python, EEG datasets, or a backend.
 
 ## Modes
 - **Mock demo** (default): runs fully in the browser via `src/lib/mock/engine.ts`, which plays the
@@ -21,7 +31,8 @@ locked dependency versions. The mock demo does not need Python, EEG datasets, or
   Fixtures: `mock-walkthrough-3min`, `mock-low-confidence`, `mock-connection-loss`, `mock-action-failure`.
   Resets on full page reload. Replay speed 1×/2×/4× (lifetimes and cooldowns scale with speed).
 - **EEG replay**: `src/lib/provider/http.ts` calls the FastAPI `/api/v1` endpoints + SSE stream.
-  The backend is not included yet. To configure its URL, copy `.env.example` to
+  Start it from the repo root with `.venv/bin/python -m uvicorn backend.main:app --port 8000`
+  (see `../backend/README.md`). To configure its URL, copy `.env.example` to
   `.env.local` and set `NEXT_PUBLIC_API_BASE` (default `http://localhost:8000/api/v1`).
 
 ## Layout

@@ -10,6 +10,7 @@ import { newId } from "@/lib/ids";
 import { MOCK_POLICY } from "@/lib/mock/fixtures";
 import { Badge, Button, Card, SimulatedBadge, Spinner, cx } from "@/components/ui";
 import { PolicyDetails, PreferencesForm } from "@/components/session/PreferencesForm";
+import { requestNotificationPermission } from "@/lib/notify";
 
 type ListState = { status: "loading" } | { status: "error"; message: string } | { status: "ready"; items: Scenario[] };
 
@@ -51,9 +52,10 @@ export default function SetupPage() {
     if (!selected) return;
     setStarting(true);
     setStartError(null);
+    requestNotificationPermission();
     try {
       const session = await providerForMode(mode).createSession(
-        { scenario_id: selected.scenario_id, data_mode: mode, preferences: prefs, replay_speed: mode === "mock" ? speed : 1 },
+        { scenario_id: selected.scenario_id, data_mode: mode, preferences: prefs, replay_speed: speed },
         idemKey.current,
       );
       router.push(`/sessions/${session.session_id}`);
@@ -196,8 +198,7 @@ export default function SetupPage() {
 
         <Card title="Preferences">
           <PreferencesForm value={prefs} onChange={(p) => setPrefs((cur) => ({ ...cur, ...p }))} />
-          {mode === "mock" && (
-            <div className="mt-4 border-t border-border pt-4">
+          <div className="mt-4 border-t border-border pt-4">
               <label htmlFor="speed" className="text-sm font-medium">
                 Replay speed
               </label>
@@ -206,9 +207,8 @@ export default function SetupPage() {
                 <option value={2}>2×</option>
                 <option value={4}>4×</option>
               </select>
-              <p className="mt-1 text-xs text-muted">Mock only. Action lifetimes and cooldowns scale with speed.</p>
-            </div>
-          )}
+              <p className="mt-1 text-xs text-muted">Action lifetimes and cooldowns scale with speed. Use 1× for a real-time demo.</p>
+          </div>
           <details className="mt-4 border-t border-border pt-3">
             <summary className="cursor-pointer text-sm text-muted">Policy values</summary>
             <div className="mt-3">

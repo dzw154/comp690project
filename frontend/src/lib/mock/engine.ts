@@ -32,6 +32,7 @@ import { ProviderError } from "@/lib/contract/types";
 import type { SubscriptionHandlers } from "@/lib/provider/types";
 import { MOCK_POLICY, type MockFixture, type PredictionSpec } from "./fixtures";
 import { newId } from "@/lib/ids";
+import { breakSuggestion } from "./suggestions";
 
 const TICK_MS = 100;
 const INTERVENTION_STATE: Partial<Record<JointStateLabel, ActionType>> = {
@@ -75,6 +76,7 @@ export class MockSessionEngine {
   private timeline: TimelinePoint[] = [];
   private stateLog: { state: JointStateLabel; startup: boolean; suppression: SuppressionReason | null }[] = [];
   private suppressedCounts: Partial<Record<SuppressionReason, number>> = {};
+  private breaksShown = 0;
 
   private connectionDropped = false;
   private dropHandled = false;
@@ -447,6 +449,7 @@ export class MockSessionEngine {
       allowed_responses: [],
       scenario_time_s: js.scenario_time_s,
       error_category: null,
+      suggestion: type === "break_suggestion" ? breakSuggestion(this.breaksShown++) : null,
     };
     this.actions.set(action.action_id, action);
     this.emit("action.updated", action);
