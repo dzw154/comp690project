@@ -25,7 +25,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 from sklearn.base import BaseEstimator, ClassifierMixin, clone
-from sklearn.linear_model import SGDClassifier
+from sklearn.linear_model import LogisticRegression, SGDClassifier
 from sklearn.model_selection import GridSearchCV, GroupKFold
 from sklearn.pipeline import Pipeline
 
@@ -45,8 +45,13 @@ class EpochLogReg(BaseEstimator, ClassifierMixin):
 
     def init(self, X, y):
         self.classes_ = np.unique(y)
+        # "balanced" class weights, computed once (partial_fit cannot take the string):
+        # Hinss workload_high is 2:1 and GAMEEMO loses windows unevenly to rejection.
+        counts = np.bincount(np.searchsorted(self.classes_, y))
+        weights = {c: len(y) / (len(self.classes_) * n) for c, n in zip(self.classes_, counts)}
         self.clf_ = SGDClassifier(loss="log_loss", penalty="l2", alpha=1.0 / (self.C * len(y)),
-                                  learning_rate="optimal", shuffle=False, random_state=self.seed)
+                                  learning_rate="optimal", shuffle=False, random_state=self.seed,
+                                  class_weight=weights)
         self.rng_ = np.random.RandomState(self.seed)
         self.epoch_ = 0
         return self
@@ -105,7 +110,9 @@ class CheckpointedPipeline(BaseEstimator, ClassifierMixin):
     def _search_C(self, pipe: Pipeline, X, y, groups) -> dict:
         """Inner GroupKFold by subject over the C grid. The preprocessing steps do
         not depend on C, so they are fitted once per inner split and shared by every
-        C value (6x fewer tangent-space fits than a plain GridSearchCV)."""
+        C value (6x fewer tangent-space fits than a plain GridSearchCV). Candidate C
+        values are scored with lbfgs logistic regression (same objective); only the
+        chosen model is trained by SGD epochs with checkpoints."""
         from joblib import Parallel, delayed
         from sklearn.metrics import balanced_accuracy_score
 
@@ -122,7 +129,10 @@ class CheckpointedPipeline(BaseEstimator, ClassifierMixin):
                 return [np.nan] * len(grid)
             scores = []
             for C in grid:
-                clf = clone(clf_proto).set_params(C=C).fit(Xtr, y[tr])
+                # Same objective as EpochLogReg (L2 log loss, balanced class weights,
+                # alpha = 1/(C n)) solved in one lbfgs call: the search only has to rank
+                # C values, and 100 SGD epochs per C x split made it ~20x slower.
+                clf = LogisticRegression(C=C, class_weight="balanced", max_iter=2000).fit(Xtr, y[tr])
                 scores.append(balanced_accuracy_score(y[va], clf.predict(Xva)))
             return scores
 
@@ -132,7 +142,7 @@ class CheckpointedPipeline(BaseEstimator, ClassifierMixin):
         mean = np.nanmean(np.array(res, dtype=float), axis=0)
         best = grid[int(np.nanargmax(mean))]
         if self.verbose:
-            print(f"  [{self.model_name}] C search {{c: round(float(m), 3) for c, m in zip(grid, mean)}} -> C={best}",
+            print(f"  [{self.model_name}] C search {dict((c, round(float(m), 3)) for c, m in zip(grid, mean))} -> C={best}",
                   flush=True)
         return {f"{clf_name}__C": best}
 

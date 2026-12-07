@@ -1,13 +1,16 @@
-"""EEGNet (braindecode ``EEGNet``, the v4 architecture) with a scikit-learn-style
-interface, early stopping on held-out training subjects, and resumable
-25/50/75% checkpoints (see ``src/checkpoint.py``).
+"""Deep models (braindecode) with a scikit-learn-style interface, early stopping on
+held-out training subjects, and resumable 25/50/75% checkpoints (see ``src/checkpoint.py``).
+
+    arch="eegnet"  : EEGNet v4 (compact: temporal filters -> depthwise spatial filters -> separable conv)
+    arch="shallow" : ShallowFBCSPNet (learned band power: temporal conv -> spatial conv -> square -> mean pool -> log)
 
 Training loop for one fold:
 
-    training windows ──► split by subject ──► train subjects ──► mini-batches ──► Adam step
+    training windows ──► split by subject ──► train subjects ──► mini-batches ──► Adam step (class-weighted loss)
                                          └─► val subjects   ──► val loss ──► early stopping
-    after epoch 25 / 50 / 75 (of max 100) ──► EEGNet_checkpoint_25%/50%/75%.pt (full resumable state)
-    on stop                                ──► EEGNet_final.pt (best-val weights)
+    after epoch 25 / 50 / 75 (of max 100) ──► <Model>_checkpoint_25%/50%/75%.pt (full resumable state)
+    on stop                                ──► (--calibrate) temperature fitted on the val subjects
+                                           ──► <Model>_final.pt (best-val weights + temperature)
 """
 from __future__ import annotations
 
@@ -24,6 +27,7 @@ from .. import checkpoint as ck
 from ..config import CFG
 
 E = CFG["eegnet"]
+ARCH_NAMES = {"eegnet": "EEGNet", "shallow": "ShallowNet"}
 
 
 def _rocm_windows_fix() -> None:
@@ -47,10 +51,13 @@ def _rocm_windows_fix() -> None:
 
 
 def resolve_device(device: str | None = None) -> torch.device:
-    """'auto' (default, from config) -> the GPU if PyTorch sees one (CUDA or ROCm/HIP), else CPU."""
+    """'auto' (default) -> CUDA/ROCm GPU if PyTorch sees one, else CPU.
+    'mps' (Apple silicon) is opt-in: it is fast but not bit-reproducible."""
     device = device or E.get("device", "auto")
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "mps" and not torch.backends.mps.is_available():
+        device = "cpu"
     if device.startswith("cuda"):
         _rocm_windows_fix()
     return torch.device(device)
@@ -61,13 +68,41 @@ def _cpu_state(sd: dict) -> dict:
     return {k: v.detach().cpu().clone() for k, v in sd.items()}
 
 
-def build_eegnet(n_chans: int, n_outputs: int, n_times: int, drop_prob: float,
-                 F1: int = E["F1"], D: int = E["D"], F2: int = E["F2"],
-                 kernel_length: int = E["kernel_length"]) -> nn.Module:
-    from braindecode.models import EEGNet
+def build_net(arch: str, n_chans: int, n_outputs: int, n_times: int, drop_prob: float, **kw) -> nn.Module:
+    if arch == "eegnet":
+        from braindecode.models import EEGNet
 
-    return EEGNet(n_chans=n_chans, n_outputs=n_outputs, n_times=n_times, F1=F1, D=D, F2=F2,
-                  kernel_length=kernel_length, drop_prob=drop_prob)
+        return EEGNet(n_chans=n_chans, n_outputs=n_outputs, n_times=n_times, drop_prob=drop_prob,
+                      F1=kw.get("F1", E["F1"]), D=kw.get("D", E["D"]), F2=kw.get("F2", E["F2"]),
+                      kernel_length=kw.get("kernel_length", E["kernel_length"]))
+    if arch == "shallow":
+        from braindecode.models import ShallowFBCSPNet
+
+        return ShallowFBCSPNet(n_chans=n_chans, n_outputs=n_outputs, n_times=n_times,
+                               drop_prob=drop_prob, final_conv_length="auto")
+    raise ValueError(f"unknown arch {arch}")
+
+
+def build_eegnet(n_chans: int, n_outputs: int, n_times: int, drop_prob: float, **kw) -> nn.Module:
+    """Backward-compatible alias."""
+    return build_net("eegnet", n_chans, n_outputs, n_times, drop_prob, **kw)
+
+
+def fit_temperature(logits: torch.Tensor, y: torch.Tensor) -> float:
+    """Temperature scaling (Guo et al. 2017): one scalar T minimizing the NLL of
+    softmax(logits / T). Changes confidence only, never the predicted class."""
+    log_t = torch.zeros(1, requires_grad=True)
+    opt = torch.optim.LBFGS([log_t], lr=0.1, max_iter=100)
+    loss_fn = nn.CrossEntropyLoss()
+
+    def closure():
+        opt.zero_grad()
+        loss = loss_fn(logits / log_t.exp(), y)
+        loss.backward()
+        return loss
+
+    opt.step(closure)
+    return float(np.clip(log_t.exp().item(), 0.05, 20.0))
 
 
 class EEGNetClassifier(BaseEstimator, ClassifierMixin):
@@ -76,7 +111,8 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
                  patience: int = E["patience"], val_fraction: float = E["val_subject_fraction"],
                  checkpoint_fractions=tuple(CFG["checkpoint_fractions"]), seed: int = CFG["seed"],
                  channel_scale: bool = True, fold_dir: str | None = None,
-                 meta: dict | None = None, verbose: bool = True, device: str | None = None):
+                 meta: dict | None = None, verbose: bool = True, device: str | None = None,
+                 arch: str = "eegnet", calibrate: bool = False):
         self.n_classes = n_classes
         self.drop_prob = drop_prob
         self.lr = lr
@@ -91,6 +127,12 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         self.meta = meta
         self.verbose = verbose
         self.device = device
+        self.arch = arch
+        self.calibrate = calibrate
+
+    @property
+    def model_name(self) -> str:
+        return ARCH_NAMES[self.arch]
 
     # ---------------------------------------------------------------- helpers
     def _log(self, msg: str) -> None:
@@ -104,28 +146,31 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         return ((X - mean) / std).astype(np.float32)
 
     def _split_val(self, groups, protect_group, rng: np.random.RandomState):
+        """Hold out whole training subjects for early stopping. Never a random window
+        split: neighbouring windows of one recording are nearly identical, so a random
+        split would make the validation loss (and the stopping epoch) optimistic."""
         cand = np.unique(groups)
         if protect_group is not None:
             cand = cand[cand != protect_group]
         n_val = max(1, int(round(self.val_fraction * len(np.unique(groups)))))
-        if len(cand) <= n_val:  # too few groups: fall back to a random window split
-            idx = rng.permutation(len(groups))
-            cut = int(len(idx) * self.val_fraction)
-            val = np.zeros(len(groups), bool)
-            val[idx[:cut]] = True
-            return ~val, val, []
+        if len(cand) <= n_val:
+            raise ValueError(f"need more than {n_val} training subjects for a subject-wise validation split "
+                             f"(got {len(cand)}); use more --subjects")
         val_groups = rng.choice(cand, size=n_val, replace=False)
         val = np.isin(groups, val_groups)
         return ~val, val, sorted(int(g) for g in val_groups)
 
     def _hparams(self) -> dict:
-        return dict(n_chans=self.n_chans_, n_outputs=self.n_classes, n_times=self.n_times_,
-                    drop_prob=self.drop_prob, F1=E["F1"], D=E["D"], F2=E["F2"],
-                    kernel_length=E["kernel_length"])
+        hp = dict(n_chans=self.n_chans_, n_outputs=self.n_classes, n_times=self.n_times_,
+                  drop_prob=self.drop_prob)
+        if self.arch == "eegnet":
+            hp.update(F1=E["F1"], D=E["D"], F2=E["F2"], kernel_length=E["kernel_length"])
+        return hp
 
     def _state(self, epoch, model, opt, best, history, loader_gen, val_groups) -> dict:
         return {
-            "kind": "eegnet",
+            "kind": self.arch,
+            "arch": self.arch,
             "epoch": epoch,
             "max_epochs": self.max_epochs,
             "model_state": _cpu_state(model.state_dict()),
@@ -139,6 +184,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
                                  seed=self.seed, val_fraction=self.val_fraction,
                                  checkpoint_fractions=list(self.checkpoint_fractions)),
             "scaler": self.scaler_,
+            "temperature": getattr(self, "temperature_", 1.0),
             "val_groups": val_groups,
             "meta": self.meta or {},
         }
@@ -148,12 +194,14 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         torch.set_num_threads(E["num_threads"])
         self.device_ = dev = resolve_device(self.device)
         fold_dir = Path(self.fold_dir) if self.fold_dir else None
-        final_path = fold_dir / ck.final_name("EEGNet") if fold_dir else None
+        name = self.model_name
+        final_path = fold_dir / ck.final_name(name) if fold_dir else None
         self.n_chans_, self.n_times_ = X.shape[1], X.shape[2]
         self.classes_ = np.arange(self.n_classes)
+        self.temperature_ = 1.0
 
         if final_path is not None and final_path.exists():
-            self._log(f"  [eegnet] {final_path} exists, loading instead of training")
+            self._log(f"  [{name}] {final_path} exists, loading instead of training")
             self._load_final(final_path)
             return self
 
@@ -180,15 +228,18 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
         torch.manual_seed(self.seed)
         loader_gen = torch.Generator().manual_seed(self.seed)
 
-        model = build_eegnet(**self._hparams()).to(dev)
+        model = build_net(self.arch, **self._hparams()).to(dev)
         opt = torch.optim.Adam(model.parameters(), lr=self.lr)
-        loss_fn = nn.CrossEntropyLoss()
+        counts = np.bincount(np.asarray(y)[tr], minlength=self.n_classes).astype(np.float32)
+        w = torch.tensor(counts.sum() / (self.n_classes * np.maximum(counts, 1)), dtype=torch.float32)
+        loss_fn = nn.CrossEntropyLoss(weight=w.to(dev))  # balanced: uneven classes cannot dominate
+        val_loss_fn = nn.CrossEntropyLoss()
         best = {"val_loss": float("inf"), "epoch": 0, "state": _cpu_state(model.state_dict()),
                 "bad_epochs": 0}
         history: list[dict] = []
         start_epoch = 0
 
-        resume = ck.latest_resumable(fold_dir, "EEGNet") if fold_dir else None
+        resume = ck.latest_resumable(fold_dir, name) if fold_dir else None
         if resume is not None:
             st = ck.load(resume)
             model.load_state_dict(st["model_state"])
@@ -196,7 +247,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
             best, history, start_epoch = st["early_stopping"], st["history"], st["epoch"]
             self.scaler_ = st["scaler"]
             ck.restore_rng(st["rng"], loader_gen)
-            self._log(f"  [eegnet] resumed from {resume.name} at epoch {start_epoch}")
+            self._log(f"  [{name}] resumed from {resume.name} at epoch {start_epoch}")
 
         save_at = ck.checkpoint_epochs(self.max_epochs, list(self.checkpoint_fractions))
         stopped_early = best["bad_epochs"] >= self.patience
@@ -216,7 +267,7 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
                 opt.step()
                 tl += loss.item() * len(yb)
                 n += len(yb)
-            vl, vacc = self._evaluate_loss(model, Xva, yva, loss_fn)
+            vl, vacc = self._evaluate_loss(model, Xva, yva, val_loss_fn)
             history.append(dict(epoch=epoch, train_loss=tl / max(n, 1), val_loss=vl, val_acc=vacc,
                                 seconds=time.time() - t0))
             if vl < best["val_loss"] - 1e-4:
@@ -224,20 +275,24 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
                         "bad_epochs": 0}
             else:
                 best["bad_epochs"] += 1
-            self._log(f"  [eegnet] epoch {epoch:3d}/{self.max_epochs} train {tl / max(n, 1):.4f} "
+            self._log(f"  [{name}] epoch {epoch:3d}/{self.max_epochs} train {tl / max(n, 1):.4f} "
                       f"val {vl:.4f} acc {vacc:.3f} ({time.time() - t0:.1f}s)")
             if fold_dir is not None and epoch in save_at:
-                path = fold_dir / ck.ckpt_name("EEGNet", save_at[epoch])
+                path = fold_dir / ck.ckpt_name(name, save_at[epoch])
                 ck.save(path, self._state(epoch, model, opt, best, history, loader_gen, val_groups))
-                self._log(f"  [eegnet] checkpoint {path.name} ({int(save_at[epoch] * 100)}%)")
+                self._log(f"  [{name}] checkpoint {path.name} ({int(save_at[epoch] * 100)}%)")
             if best["bad_epochs"] >= self.patience:
-                self._log(f"  [eegnet] early stop at epoch {epoch} (best {best['epoch']})")
+                self._log(f"  [{name}] early stop at epoch {epoch} (best {best['epoch']})")
                 stopped_early = True
 
         model.load_state_dict(best["state"])  # CPU tensors are copied onto the model's device
         self.model_ = model.eval()
         self.history_ = history
         self.best_epoch_ = best["epoch"]
+        if self.calibrate:
+            # Same held-out training subjects as early stopping: never the test subject.
+            self.temperature_ = fit_temperature(self._logits(Xva).cpu(), yva.cpu())
+            self._log(f"  [{name}] temperature {self.temperature_:.3f} (fitted on val subjects {val_groups})")
         if final_path is not None:
             st = self._state(len(history), model, opt, best, history, None, val_groups)
             st["final"] = True
@@ -266,23 +321,28 @@ class EEGNetClassifier(BaseEstimator, ClassifierMixin):
     def load_state(self, st: dict) -> "EEGNetClassifier":
         """Build the network from any checkpoint (25/50/75% or final) for evaluation."""
         hp = st["hparams"]
+        self.arch = st.get("arch", "eegnet")
         self.n_chans_, self.n_times_ = hp["n_chans"], hp["n_times"]
         self.n_classes = hp["n_outputs"]
         self.classes_ = np.arange(self.n_classes)
         self.scaler_ = st["scaler"]
+        self.temperature_ = float(st.get("temperature", 1.0))
         self.device_ = resolve_device(self.device)
-        model = build_eegnet(**hp)
+        model = build_net(self.arch, **hp)
         model.load_state_dict(st["model_state"])
         self.model_ = model.to(self.device_).eval()
         self.history_ = st.get("history", [])
         return self
 
     @torch.no_grad()
+    def _logits(self, Xt: torch.Tensor) -> torch.Tensor:
+        self.model_.eval()
+        return torch.cat([self.model_(Xt[i:i + 512].to(self.device_)) for i in range(0, len(Xt), 512)])
+
+    @torch.no_grad()
     def predict_proba(self, X):
-        Xs = torch.from_numpy(self._scale(X))
-        out = [torch.softmax(self.model_(Xs[i:i + 512].to(self.device_)), dim=1).cpu()
-               for i in range(0, len(Xs), 512)]
-        return torch.cat(out).numpy()
+        logits = self._logits(torch.from_numpy(self._scale(X))).cpu()
+        return torch.softmax(logits / self.temperature_, dim=1).numpy()
 
     def predict(self, X):
         return self.predict_proba(X).argmax(1)

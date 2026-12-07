@@ -1,20 +1,33 @@
 # Central configuration. Paths are resolved relative to this file's directory
 # (the repo root) unless absolute.
+#
+# Machine-specific paths go in config.local.yaml (git-ignored), not here.
+# Copy config.local.example.yaml to config.local.yaml and edit it.
 
-data_root: "D:/comp690/Project"          # raw datasets live here; never modified
+data_root: "D:/comp690/Project"          # default (Windows lab PC); override in config.local.yaml
 cache_dir: "cache"                        # .npz caches (git-ignored)
 results_dir: "results"                    # metrics JSON per run
 weights_dir: "model_weights"              # fitted models and training checkpoints
 seed: 42
 checkpoint_fractions: [0.25, 0.50, 0.75]   # iterative models save state at these points of max_epochs
 
+# One window cadence for both pipelines: every model scores 2 s of EEG, and the
+# replay/fusion layer pairs one workload and one emotion prediction per 2 s interval.
+# Hinss is distributed as back-to-back 2 s epochs, so its hop is fixed at 2 s.
+window:
+  length_s: 2.0
+  hop_s: 2.0
+
 hinss:
-  subdir: "hinss/sourcedata"
+  subdir: "hinss/sourcedata"              # folder that holds P01..P15
   sessions: [1, 2]                        # session 3 is unlabeled; ignored
-  conditions: {MATBeasy: 0, MATBmed: 1, MATBdiff: 2}
-  class_names: [easy, medium, difficult]
+  conditions: {MATBeasy: 0, MATBmed: 1, MATBdiff: 2}   # MATB-II only; resting state is not labeled
+  tasks:                                  # condition index -> class, per task
+    workload:      {classes: [easy, medium, difficult], map: [0, 1, 2]}
+    workload_high: {classes: [not_high, high],          map: [0, 0, 1]}   # what the joint-state rule uses
+  n_channels: 61
   sfreq: 250
-  sfreq_eegnet: 128                       # second cache, (n, 61, 256)
+  sfreq_eegnet: 128                       # second cache for the deep models, (n, 61, 256)
   channels_14: [AF3, AF4, F3, F4, F7, F8, FC5, FC6, O1, O2, P7, P8, T7, T8]
 
 gameemo:
@@ -22,13 +35,20 @@ gameemo:
   channels: [AF3, AF4, F3, F4, F7, F8, FC5, FC6, O1, O2, P7, P8, T7, T8]
   sfreq: 128
   bandpass: [1.0, 45.0]
-  notch: 50.0
-  window_s: 2.0
+  notch: 50.0                             # kept for cache compatibility; the 45 Hz low-pass already removes it
   reject_ptp_uv: 150.0
   max_reject_fraction: 0.5                # drop a subject losing more than this
   games: {G1: boring, G2: calm, G3: horror, G4: funny}
-  valence: {G1: 0, G2: 1, G3: 0, G4: 1}   # 0 = negative, 1 = positive
-  valence_names: [negative, positive]
+  tasks:                                  # game index (G1..G4) -> class, per task
+    valence: {classes: [negative, positive], map: [0, 1, 0, 1]}   # boring+horror vs calm+funny
+    arousal: {classes: [low, high],          map: [0, 0, 1, 1]}   # boring+calm vs horror+funny
+    game:    {classes: [boring, calm, horror, funny], map: [0, 1, 2, 3]}
+
+# Model class name -> label used by the dashboard contract (frontend/src/lib/contract/types.ts)
+contract_labels:
+  workload: {easy: low, medium: medium, difficult: high}
+  workload_high: {not_high: not_high, high: high}   # binary runtime model (contract v0.3)
+  valence: {negative: negative, positive: positive}
 
 features:
   welch_seg_s: 1.0
@@ -46,7 +66,22 @@ tuning:
 linear_sgd:                               # bp_lr and ts_lr classifier (epoch-trained logistic regression)
   max_epochs: 100
 
-eegnet:
+random_forest:                            # bp_rf
+  n_estimators: 300
+  min_samples_leaf: 5
+  max_features: sqrt
+  n_jobs: -1
+
+svm:                                      # bp_svm (RBF); probabilities from grouped Platt scaling
+  C: 1.0
+  gamma: scale
+
+calibration:                              # --calibrate
+  inner_folds: 3                          # classical: sigmoid fitted on held-out training subjects
+  ece_bins: 10
+  coverage_thresholds: [0.5, 0.6, 0.7, 0.8, 0.9]
+
+eegnet:                                   # also used by shallow (ShallowFBCSPNet) except F1/D/F2/kernel_length
   F1: 8
   D: 2
   F2: 16
@@ -59,4 +94,4 @@ eegnet:
   dropout_cross_session: 0.5
   val_subject_fraction: 0.15              # training subjects held out for early stopping
   num_threads: 6
-  device: auto                            # auto = GPU if PyTorch sees one (CUDA or ROCm), else CPU
+  device: auto                            # auto = CUDA/ROCm GPU if PyTorch sees one, else CPU. "mps" = Apple GPU (opt-in)

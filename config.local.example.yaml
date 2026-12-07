@@ -1,0 +1,19 @@
+# Copy to config.local.yaml (git-ignored) and point it at YOUR copy of the raw datasets.
+# Only the keys you set here override config.yaml. Relative paths are resolved from the
+# repo root; forward slashes work on Windows too.
+
+# --- Windows example (datasets in D:/comp690/Project/hinss and .../GameEmo) ---
+# data_root: "D:/comp690/Project"
+# hinss:   {subdir: "hinss/sourcedata"}
+# gameemo: {subdir: "GameEmo/Database for Emotion Recognition System Based on EEG Signals and Various Computer Games - GAMEEMO/GAMEEMO"}
+
+# --- macOS example (datasets in the folder that contains this repo) ---
+data_root: ".."
+hinss:   {subdir: "hinss dataset/sourcedata"}
+gameemo: {subdir: "Database for Emotion Recognition System Based on EEG Signals and Various Computer Games - GAMEEMO/GAMEEMO"}
+
+# hinss.subdir must contain P01..P15/S{1,2}/eeg/alldata_sbjXX_sessY_MATB{easy,med,diff}.set
+# gameemo.subdir must contain (S01)..(S28)/Preprocessed EEG Data/.csv format/S01G1AllChannels.csv
+
+# Optional: Apple-silicon GPU for EEGNet/ShallowNet (CPU is the reproducible default)
+# eegnet: {device: mps}
